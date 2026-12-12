@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const UI_VERSION = '4.4.0';
+const UI_VERSION = '4.4.1';
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const CONV_ID_RE = /^[0-9a-fA-F-]{8,}$/;
@@ -309,7 +309,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
     if (sid && rsid) {
       explicitRootMap.set(sid, rsid);
     }
-    if (sid && cid && !directConvBySid.has(sid)) {
+    if (sid && cid && String(t.mode || '') !== 'lifecycle' && !directConvBySid.has(sid)) {
       directConvBySid.set(sid, cid);
     }
   }
@@ -328,6 +328,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
   }
 
   for (const t of turns) {
+    if (String(t.mode || '') === 'lifecycle') continue;
     const sid = String(t.session_id || '');
     const cid = t.agy_conversation_id ? String(t.agy_conversation_id).trim() : '';
     if (!cid) continue;
@@ -343,6 +344,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
       : '';
 
   const grouped = new Map();
+  const groupsByRoot = new Map();
   let visibleTurnCount = 0;
 
   for (let idx = 0; idx < turns.length; idx++) {
@@ -352,8 +354,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
     const tMode = String(t.mode || 'discuss');
 
     if (tMode === 'lifecycle') {
-      const g = grouped.get(rootId);
-      if (g) {
+      const applyLifecycle = (g) => {
         const act = String(t.lifecycle_action || '');
         const src = String(t.lifecycle_source || 'manual');
         if (act === 'archived') {
@@ -368,6 +369,19 @@ export function readSessions(quota, paths = resolveDataPaths()) {
           g.archived = false;
           g.hidden = false;
           g.lifecycleSource = src;
+        }
+      };
+      const recLifeConv = t.agy_conversation_id ? String(t.agy_conversation_id).trim() : '';
+      if (recLifeConv) {
+        const target = grouped.get(`${recLifeConv}::${rootId}`) || grouped.get(rootId);
+        if (target && sessionMatchesConversation(target, recLifeConv)) {
+          applyLifecycle(target);
+        }
+      } else {
+        // Never broadcast an unscoped lifecycle record across split multi-conversation shared roots
+        const singleGroup = grouped.get(rootId);
+        if (singleGroup && !singleGroup.isSharedRoot) {
+          applyLifecycle(singleGroup);
         }
       }
       continue;
@@ -427,6 +441,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
         planType: plan,
         agyConversationId: recConvId,
         agyConversationIds: recConvId ? [recConvId] : [],
+        isSharedRoot: Boolean(rootConvs && rootConvs.size > 1),
         status: turnStatus,
         lastExecStatus: null,
         startedAt: Number(t.ts || 0),
@@ -441,6 +456,8 @@ export function readSessions(quota, paths = resolveDataPaths()) {
         turns: [],
       };
       grouped.set(groupKey, group);
+      if (!groupsByRoot.has(rootId)) groupsByRoot.set(rootId, []);
+      groupsByRoot.get(rootId).push(group);
     }
 
     const ts = Number(t.ts || 0);
@@ -1166,6 +1183,24 @@ async function updateBoardSettings(payload = {}) {
   return { ok: true, settings };
 }
 
+let settingsWriteChain = Promise.resolve();
+
+export function enqueueBoardSettingsUpdate(
+  payload = {},
+  onSaved = null,
+  updater = updateBoardSettings
+) {
+  const run = settingsWriteChain.then(async () => {
+    const res = await updater(payload);
+    if (res && res.ok && res.settings && typeof onSaved === 'function') {
+      onSaved(res.settings);
+    }
+    return res;
+  });
+  settingsWriteChain = run.catch(() => {});
+  return run;
+}
+
 export async function runSessionCleanupAction(
   payload,
   source = 'manual',
@@ -1195,6 +1230,11 @@ export async function runSessionCleanupAction(
     );
     if (!targetGroup) {
       return { ok: false, error: '该议题不属于当前会话，拒绝跨会话操作' };
+    }
+  } else if (source === 'agy_sync' && payload && payload.conversationId) {
+    const syncConv = String(payload.conversationId || '').trim();
+    if (isValidConversationId(syncConv)) {
+      reqConv = syncConv;
     }
   }
   const args = [
@@ -1347,7 +1387,7 @@ export function decideGroupLifecycleSync(group, probeResults, missingStrikesMap)
 
   // All linked conversations returned confirmed_missing
   if (probeResults.every((r) => r.state === 'confirmed_missing') && !group.hidden) {
-    const nextStrikes = (missingStrikesMap.get(group.rootSessionId) || 0) + 1;
+    const nextStrikes = Math.min(3, (missingStrikesMap.get(group.rootSessionId) || 0) + 1);
     missingStrikesMap.set(group.rootSessionId, nextStrikes);
     if (nextStrikes >= 3) {
       return 'hide';
@@ -1356,90 +1396,317 @@ export function decideGroupLifecycleSync(group, probeResults, missingStrikesMap)
   return null;
 }
 
-const groupMissingStrikes = new Map();
-let lifecycleSyncRunning = false;
+/**
+ * Request-driven lifecycle sync controller:
+ * - Zero periodic business timers and zero LS RPCs when idle with no pending 3-strike/busy work.
+ * - Full scans run once on boot (4s), on re-enable (1.2s), and on `/api/state` demand (>=60s cooldown).
+ * - 18s fast follow-ups scan ONLY `pendingRoots` (sub-3 missing strikes or bounded per-root busy retries).
+ */
+export function createLifecycleSyncController(deps = {}) {
+  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+  const setTimer = typeof deps.setTimeout === 'function' ? deps.setTimeout : setTimeout;
+  const clearTimer = typeof deps.clearTimeout === 'function' ? deps.clearTimeout : clearTimeout;
+  const getPaths =
+    typeof deps.resolveDataPaths === 'function' ? deps.resolveDataPaths : resolveDataPaths;
+  const loadSettings = typeof deps.readSettings === 'function' ? deps.readSettings : readSettings;
+  const loadParsed =
+    typeof deps.getParsedHistoryAndQuota === 'function'
+      ? deps.getParsedHistoryAndQuota
+      : getParsedHistoryAndQuota;
+  const loadLiveTurns =
+    typeof deps.listAllLiveActiveTurns === 'function'
+      ? deps.listAllLiveActiveTurns
+      : (knownIds, paths) => listAllLiveActiveTurns(knownIds, paths, isPidAlive);
+  const getLsEnv =
+    typeof deps.getLsEnv === 'function'
+      ? deps.getLsEnv
+      : () => ({
+          lsOrigin: resolveLoopbackLsOrigin(process.env.ANTIGRAVITY_LS_ADDRESS),
+          csrfToken: String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim(),
+          convsDir: join(
+            process.env.ANTIGRAVITY_APP_DATA_DIR
+              ? resolve(process.env.ANTIGRAVITY_APP_DATA_DIR)
+              : join(homedir(), '.gemini', 'antigravity'),
+            'conversations'
+          ),
+        });
+  const checkConvsDir =
+    typeof deps.isConvsDirHealthy === 'function' ? deps.isConvsDirHealthy : isConvsDirHealthy;
+  const probeConv =
+    typeof deps.probeConversation === 'function'
+      ? deps.probeConversation
+      : probeAntigravityConversation;
+  const execCleanup =
+    typeof deps.runCleanup === 'function'
+      ? deps.runCleanup
+      : (payload) => runSessionCleanupAction(payload, 'agy_sync', '0.8', getPaths());
 
-async function runLifecycleSyncCycle() {
-  if (lifecycleSyncRunning) return;
-  lifecycleSyncRunning = true;
-  try {
-    const paths = resolveDataPaths();
-    const settings = readSettings(paths);
-    if (!settings.auto_sync_lifecycle) return;
+  const INITIAL_DELAY_MS = deps.initialDelayMs ?? 4000;
+  const DEMAND_DELAY_MS = deps.demandDelayMs ?? 1200;
+  const FAST_RETRY_DELAY_MS = deps.fastRetryDelayMs ?? 18000;
+  const FULL_SYNC_COOLDOWN_MS = deps.fullSyncCooldownMs ?? 60000;
+  const MAX_BUSY_RETRIES = deps.maxBusyRetries ?? 3;
 
-    const lsOrigin = resolveLoopbackLsOrigin(process.env.ANTIGRAVITY_LS_ADDRESS);
-    const csrfToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-    if (!lsOrigin || !csrfToken) return;
+  const strikes = new Map();
+  const busyRetries = new Map();
+  let pendingRoots = new Set();
+  let timer = null;
+  let timerMode = null; // 'full' | 'fast' | null
+  let running = false;
+  let enabled = null;
+  let generation = 0;
+  let lastFullSyncFinishedAt = 0;
+  let pendingEnableWake = false;
 
-    const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR
-      ? resolve(process.env.ANTIGRAVITY_APP_DATA_DIR)
-      : join(homedir(), '.gemini', 'antigravity');
-    const convsDir = join(appDataDir, 'conversations');
-    const dirHealthy = isConvsDirHealthy(convsDir);
+  function clearScheduledTimer() {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+      timerMode = null;
+    }
+  }
 
-    const { allSessions, knownDispatchIds } = getParsedHistoryAndQuota(paths);
-    if (!Array.isArray(allSessions) || allSessions.length === 0) return;
+  function resetPendingState() {
+    clearScheduledTimer();
+    strikes.clear();
+    busyRetries.clear();
+    pendingRoots = new Set();
+    pendingEnableWake = false;
+  }
 
-    // Skip cycle quietly for conversations that currently have an active in-flight turn
-    const liveTurns = listAllLiveActiveTurns(knownDispatchIds, paths, isPidAlive);
-    const busyRoots = new Set(liveTurns.map((lt) => lt.rootSessionId || lt.sessionId).filter(Boolean));
-    const busyConvs = new Set(liveTurns.map((lt) => lt.agyConversationId).filter(Boolean));
-
-    const convProbeCache = new Map();
-    for (const group of allSessions) {
-      const cids = Array.isArray(group.agyConversationIds)
-        ? group.agyConversationIds.filter((c) => UUID_RE.test(String(c || '')))
-        : [];
-      if (
-        cids.length === 0 ||
-        group.isLive ||
-        busyRoots.has(group.rootSessionId) ||
-        cids.some((c) => busyConvs.has(c))
-      ) {
-        continue;
-      }
-
-      const results = [];
-      for (const cid of cids) {
-        if (!convProbeCache.has(cid)) {
-          convProbeCache.set(
-            cid,
-            await probeAntigravityConversation(cid, lsOrigin, csrfToken, convsDir, dirHealthy)
-          );
-        }
-        results.push(convProbeCache.get(cid));
-      }
-
-      const desiredAction = decideGroupLifecycleSync(group, results, groupMissingStrikes);
-      if (!desiredAction) continue;
-
-      const res = await runSessionCleanupAction(
-        { sessionId: group.rootSessionId, action: desiredAction },
-        'agy_sync',
-        '0.8'
-      );
-      if (res.ok && desiredAction === 'hide') {
-        groupMissingStrikes.delete(group.rootSessionId);
-      } else if (res.busy) {
-        // Defer remaining sync actions until next idle cycle
-        break;
+  function schedule(delayMs, mode = 'full') {
+    if (!enabled) return;
+    if (timer !== null) {
+      if (timerMode === 'fast' && mode === 'full' && delayMs < FAST_RETRY_DELAY_MS) {
+        clearScheduledTimer();
+      } else {
+        return;
       }
     }
-  } catch {
-    // never crash sidecar on background sync check
-  } finally {
-    lifecycleSyncRunning = false;
+    const scheduledGen = generation;
+    timerMode = mode;
+    timer = setTimer(() => {
+      const runMode = timerMode || mode;
+      timer = null;
+      timerMode = null;
+      void runCycle(scheduledGen, runMode);
+    }, delayMs);
+    if (timer && typeof timer.unref === 'function') {
+      timer.unref();
+    }
   }
-}
 
-function scheduleLifecycleSyncLoop(delayMs = 18000) {
-  const timer = setTimeout(async () => {
-    await runLifecycleSyncCycle();
-    scheduleLifecycleSyncLoop(18000);
-  }, delayMs);
-  if (typeof timer.unref === 'function') {
-    timer.unref();
+  function syncEnabled(nextEnabled, { fromBootstrap = false } = {}) {
+    const boolNext = Boolean(nextEnabled);
+    if (enabled === null) {
+      enabled = boolNext;
+      if (enabled) {
+        schedule(fromBootstrap ? INITIAL_DELAY_MS : DEMAND_DELAY_MS, 'full');
+      }
+      return;
+    }
+    if (enabled === boolNext) {
+      return;
+    }
+    enabled = boolNext;
+    generation += 1;
+    resetPendingState();
+    if (enabled) {
+      if (running) {
+        pendingEnableWake = true;
+      } else {
+        schedule(DEMAND_DELAY_MS, 'full');
+      }
+    }
   }
+
+  async function runCycle(expectedGen, mode = 'full') {
+    if (running || !enabled || expectedGen !== generation) return;
+    running = true;
+    const isFast = mode === 'fast';
+    const nextPendingRoots = new Set();
+    let cycleValid = false;
+
+    try {
+      const paths = getPaths();
+      const persisted = loadSettings(paths);
+      if (!persisted.auto_sync_lifecycle) {
+        syncEnabled(false);
+        return;
+      }
+      if (!enabled || expectedGen !== generation) return;
+
+      const { lsOrigin, csrfToken, convsDir } = getLsEnv();
+      if (!lsOrigin || !csrfToken) {
+        cycleValid = true;
+        return;
+      }
+
+      const dirHealthy = checkConvsDir(convsDir);
+      const { allSessions, knownDispatchIds } = loadParsed(paths);
+      if (!Array.isArray(allSessions) || allSessions.length === 0) {
+        cycleValid = true;
+        return;
+      }
+
+      const liveTurns = loadLiveTurns(knownDispatchIds, paths);
+      const busyRoots = new Set(
+        liveTurns.map((lt) => lt.rootSessionId || lt.sessionId).filter(Boolean)
+      );
+      const busyConvs = new Set(liveTurns.map((lt) => lt.agyConversationId).filter(Boolean));
+
+      const rootGroupCounts = new Map();
+      for (const g of allSessions) {
+        if (g && g.rootSessionId) {
+          rootGroupCounts.set(g.rootSessionId, (rootGroupCounts.get(g.rootSessionId) || 0) + 1);
+        }
+      }
+
+      const convProbeCache = new Map();
+
+      for (const group of allSessions) {
+        if (!enabled || expectedGen !== generation) return;
+        const rootId = String((group && group.rootSessionId) || '');
+        if (!rootId) continue;
+        if (isFast && !pendingRoots.has(rootId)) continue;
+
+        if (group.isSharedRoot || (rootGroupCounts.get(rootId) || 0) > 1) {
+          strikes.delete(rootId);
+          busyRetries.delete(rootId);
+          continue;
+        }
+        if (group.lifecycleSource === 'manual' && (group.hidden || group.archived)) {
+          strikes.delete(rootId);
+          busyRetries.delete(rootId);
+          continue;
+        }
+
+        const cids = Array.isArray(group.agyConversationIds)
+          ? group.agyConversationIds.filter((c) => UUID_RE.test(String(c || '')))
+          : [];
+        if (
+          cids.length === 0 ||
+          group.isLive ||
+          busyRoots.has(rootId) ||
+          cids.some((c) => busyConvs.has(c))
+        ) {
+          strikes.delete(rootId);
+          busyRetries.delete(rootId);
+          continue;
+        }
+
+        const results = [];
+        for (const cid of cids) {
+          if (!convProbeCache.has(cid)) {
+            const probeRes = await probeConv(cid, lsOrigin, csrfToken, convsDir, dirHealthy);
+            if (!enabled || expectedGen !== generation) return;
+            convProbeCache.set(cid, probeRes);
+          }
+          results.push(convProbeCache.get(cid));
+        }
+
+        const desiredAction = decideGroupLifecycleSync(group, results, strikes);
+        if (!desiredAction) {
+          busyRetries.delete(rootId);
+          const curStrike = strikes.get(rootId) || 0;
+          if (curStrike > 0 && curStrike < 3) {
+            nextPendingRoots.add(rootId);
+          }
+          continue;
+        }
+
+        if (!enabled || expectedGen !== generation) return;
+        const res = await execCleanup({
+          sessionId: rootId,
+          action: desiredAction,
+          conversationId: cids.length === 1 ? cids[0] : '',
+        });
+        if (!enabled || expectedGen !== generation) return;
+
+        if (res && res.ok) {
+          strikes.delete(rootId);
+          busyRetries.delete(rootId);
+        } else if (res && res.busy) {
+          const tries = (busyRetries.get(rootId) || 0) + 1;
+          if (tries <= MAX_BUSY_RETRIES) {
+            busyRetries.set(rootId, tries);
+            nextPendingRoots.add(rootId);
+          } else {
+            busyRetries.delete(rootId);
+            strikes.delete(rootId);
+          }
+        } else {
+          // Permanent/non-busy cleanup failure: drop from fast retry and wait for next full scan
+          strikes.delete(rootId);
+          busyRetries.delete(rootId);
+        }
+      }
+
+      cycleValid = Boolean(enabled) && expectedGen === generation;
+    } catch {
+      // Never crash sidecar on background sync check; treat attempt as completed so polls don't hot-loop
+      cycleValid = Boolean(enabled) && expectedGen === generation;
+    } finally {
+      running = false;
+      if (!enabled) {
+        clearScheduledTimer();
+      } else if (pendingEnableWake) {
+        pendingEnableWake = false;
+        schedule(DEMAND_DELAY_MS, 'full');
+      } else if (expectedGen === generation && cycleValid) {
+        if (!isFast) {
+          lastFullSyncFinishedAt = now();
+        }
+        for (const k of Array.from(strikes.keys())) {
+          if (!nextPendingRoots.has(k)) strikes.delete(k);
+        }
+        for (const k of Array.from(busyRetries.keys())) {
+          if (!nextPendingRoots.has(k)) busyRetries.delete(k);
+        }
+        pendingRoots = nextPendingRoots;
+        if (pendingRoots.size > 0) {
+          schedule(FAST_RETRY_DELAY_MS, 'fast');
+        }
+      }
+    }
+  }
+
+  function start() {
+    const s = loadSettings(getPaths());
+    syncEnabled(Boolean(s.auto_sync_lifecycle), { fromBootstrap: true });
+  }
+
+  function noteStatePoll(currentSettings = null) {
+    const s = currentSettings || loadSettings(getPaths());
+    const wasNull = enabled === null;
+    syncEnabled(Boolean(s.auto_sync_lifecycle), { fromBootstrap: false });
+    if (wasNull || !enabled || running) return;
+    if (now() - lastFullSyncFinishedAt >= FULL_SYNC_COOLDOWN_MS) {
+      schedule(DEMAND_DELAY_MS, 'full');
+    }
+  }
+
+  function getDebugSnapshot() {
+    return {
+      enabled,
+      running,
+      hasTimer: timer !== null,
+      timerMode,
+      generation,
+      lastFullSyncFinishedAt,
+      pendingRoots: Array.from(pendingRoots),
+      strikes: Object.fromEntries(strikes.entries()),
+      busyRetries: Object.fromEntries(busyRetries.entries()),
+    };
+  }
+
+  return {
+    start,
+    noteStatePoll,
+    syncEnabled,
+    runCycle,
+    getDebugSnapshot,
+  };
 }
 
 export function cancelVerifiedActiveTurn(payload = {}, paths = resolveDataPaths()) {
@@ -1524,6 +1791,7 @@ export function cancelVerifiedActiveTurn(payload = {}, paths = resolveDataPaths(
 if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '1') {
   const { SidecarApp, Response } = await import('sidecar_sdk');
   const app = new SidecarApp();
+  const lifecycleController = createLifecycleSyncController();
 
   app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
   app.page(
@@ -1544,11 +1812,14 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
   app.api(
     '/api/state',
     (data) => {
+      const paths = resolveDataPaths();
       const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
-      return buildBoardState(data && data.etag ? String(data.etag) : '', resolveDataPaths(), isPidAlive, {
+      const res = buildBoardState(data && data.etag ? String(data.etag) : '', paths, isPidAlive, {
         conversationId: bound.ok ? bound.conversationId : '',
         strictConversationScope: true,
       });
+      lifecycleController.noteStatePoll(res.settings || readSettings(paths));
+      return res;
     },
     'GET'
   );
@@ -1562,7 +1833,10 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
 
   app.api(
     '/api/settings',
-    async (data) => await updateBoardSettings(data || {}),
+    async (data) =>
+      await enqueueBoardSettingsUpdate(data || {}, (savedSettings) => {
+        lifecycleController.syncEnabled(Boolean(savedSettings.auto_sync_lifecycle));
+      }),
     'POST'
   );
 
@@ -1596,6 +1870,6 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
     'POST'
   );
 
-  scheduleLifecycleSyncLoop(4000);
+  lifecycleController.start();
   app.run();
 }

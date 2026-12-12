@@ -357,8 +357,430 @@
   }
 
   globalThis.__councilCallerLabel = callerLabel;
+  function fmtCompactAge(epochSec, nowMs = Date.now()) {
+    if (!epochSec) return '';
+    const diff = Math.max(0, Math.floor(nowMs / 1000 - epochSec));
+    if (diff < 60) return '刚刚';
+    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+    const d = new Date(epochSec * 1000);
+    return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function refreshCompactAgeNodes(nodes, nowMs = Date.now()) {
+    if (!nodes) return 0;
+    let updated = 0;
+    for (const el of nodes) {
+      const ts = Number(
+        (typeof el.getAttribute === 'function' ? el.getAttribute('data-age-ts') : el.dataset && el.dataset.ageTs) || 0
+      );
+      if (ts > 0) {
+        const next = fmtCompactAge(ts, nowMs);
+        if (el.textContent !== next) {
+          el.textContent = next;
+          updated += 1;
+        }
+      }
+    }
+    return updated;
+  }
+
+  /**
+   * Visibility-aware, single-flight adaptive poll & timer controller:
+   * - Zero business timers (poll, live 1s ticker, or transient UI timers) while hidden (`document.hidden` or `0x0` iframe).
+   * - Synchronous conversation identity switch runs BEFORE hidden/single-flight guards so stale DOM never leaks across switches.
+   * - Drain-loop single-flight with 8s AbortController timeout and full waiter release on hide/cancel.
+   */
+  function createBoardPollScheduler(hooks = {}) {
+    const isHidden = typeof hooks.isHidden === 'function' ? hooks.isHidden : () => false;
+    const getConversationId =
+      typeof hooks.getConversationId === 'function' ? hooks.getConversationId : () => '';
+    const onConversationChanged =
+      typeof hooks.onConversationChanged === 'function' ? hooks.onConversationChanged : () => {};
+    const fetchState = hooks.fetchState;
+    const applyPayload = typeof hooks.applyPayload === 'function' ? hooks.applyPayload : () => ({});
+    const refreshAges = typeof hooks.refreshAges === 'function' ? hooks.refreshAges : () => {};
+    const tickLive = typeof hooks.tickLive === 'function' ? hooks.tickLive : () => {};
+    const hasActiveTurn =
+      typeof hooks.hasActiveTurn === 'function' ? hooks.hasActiveTurn : () => false;
+    const setTimer = typeof hooks.setTimeout === 'function' ? hooks.setTimeout : setTimeout;
+    const clearTimer = typeof hooks.clearTimeout === 'function' ? hooks.clearTimeout : clearTimeout;
+    const setTickInterval =
+      typeof hooks.setInterval === 'function' ? hooks.setInterval : setInterval;
+    const clearTickInterval =
+      typeof hooks.clearInterval === 'function' ? hooks.clearInterval : clearInterval;
+
+    const ACTIVE_POLL_MS = hooks.activePollMs ?? 1500;
+    const IDLE_POLL_MS = hooks.idlePollMs ?? 4000;
+    const REQUEST_TIMEOUT_MS = hooks.requestTimeoutMs ?? 8000;
+    const LIVE_TICK_MS = hooks.liveTickMs ?? 1000;
+    const BURST_FAST_POLLS = hooks.burstFastPolls ?? 4;
+
+    let trackedConvId = null;
+    let convGen = 0;
+    let wasHidden = Boolean(isHidden());
+    let needsForcePoll = wasHidden;
+    let stoppedForReload = false;
+    let pollTimer = null;
+    let pollTimerDueFast = false;
+    let liveInterval = null;
+    let activeAbort = null;
+    let activeTimeoutTimer = null;
+    let drainPromise = null;
+    let pendingPoll = false;
+    let pendingForce = false;
+    let pendingIsBackground = true;
+    let fastBurstRemaining = BURST_FAST_POLLS;
+    const transientTimers = new Map();
+
+    function clearPollTimer() {
+      if (pollTimer !== null) {
+        clearTimer(pollTimer);
+        pollTimer = null;
+        pollTimerDueFast = false;
+      }
+    }
+
+    function stopLiveTicker() {
+      if (liveInterval !== null) {
+        clearTickInterval(liveInterval);
+        liveInterval = null;
+      }
+    }
+
+    function syncLiveTicker() {
+      if (!stoppedForReload && !isHidden() && hasActiveTurn()) {
+        if (liveInterval === null) {
+          liveInterval = setTickInterval(() => {
+            if (stoppedForReload || isHidden() || !hasActiveTurn()) {
+              stopLiveTicker();
+              return;
+            }
+            tickLive();
+          }, LIVE_TICK_MS);
+        }
+      } else {
+        stopLiveTicker();
+      }
+    }
+
+    function abortInFlight() {
+      if (activeTimeoutTimer !== null) {
+        clearTimer(activeTimeoutTimer);
+        activeTimeoutTimer = null;
+      }
+      if (activeAbort) {
+        const ctrl = activeAbort;
+        activeAbort = null;
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore abort errors
+        }
+      }
+    }
+
+    function clearTransientTimers() {
+      for (const [key, entry] of Array.from(transientTimers.entries())) {
+        clearTimer(entry.id);
+        if (entry.forcePollOnHide) {
+          needsForcePoll = true;
+        }
+        transientTimers.delete(key);
+      }
+    }
+
+    function scheduleTransient(key, fn, delayMs, { forcePollOnHide = false } = {}) {
+      if (stoppedForReload) return;
+      if (transientTimers.has(key)) {
+        clearTimer(transientTimers.get(key).id);
+        transientTimers.delete(key);
+      }
+      if (isHidden()) {
+        if (forcePollOnHide) {
+          needsForcePoll = true;
+        }
+        return;
+      }
+      const id = setTimer(() => {
+        transientTimers.delete(key);
+        if (stoppedForReload || isHidden()) {
+          if (forcePollOnHide) {
+            needsForcePoll = true;
+          }
+          return;
+        }
+        fn();
+      }, delayMs);
+      transientTimers.set(key, { id, forcePollOnHide });
+    }
+
+    function parkForHidden() {
+      wasHidden = true;
+      clearPollTimer();
+      stopLiveTicker();
+      clearTransientTimers();
+      abortInFlight();
+    }
+
+    function syncConversationIdentity(nextRawConvId) {
+      const nextCid = String(nextRawConvId ?? '').trim();
+      if (trackedConvId === nextCid) {
+        return false;
+      }
+      const hadPrior = trackedConvId !== null;
+      trackedConvId = nextCid;
+      convGen += 1;
+      fastBurstRemaining = BURST_FAST_POLLS;
+      needsForcePoll = true;
+      clearPollTimer();
+      stopLiveTicker();
+      clearTransientTimers();
+      abortInFlight();
+      if (hadPrior) {
+        onConversationChanged(nextCid);
+      }
+      return hadPrior;
+    }
+
+    function scheduleNextPoll() {
+      clearPollTimer();
+      if (stoppedForReload || drainPromise !== null) return;
+      if (isHidden()) {
+        parkForHidden();
+        return;
+      }
+      const useFast = Boolean(hasActiveTurn() || fastBurstRemaining > 0);
+      if (!hasActiveTurn() && fastBurstRemaining > 0) {
+        fastBurstRemaining -= 1;
+      }
+      const delayMs = useFast ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+      pollTimerDueFast = useFast;
+      pollTimer = setTimer(() => {
+        pollTimer = null;
+        pollTimerDueFast = false;
+        void poll(false, { isBackground: true });
+      }, delayMs);
+    }
+
+    function raceAbort(promise, signal) {
+      if (!signal) return Promise.resolve(promise);
+      if (signal.aborted) return Promise.reject(new Error('aborted'));
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(new Error('aborted'));
+        signal.addEventListener('abort', onAbort, { once: true });
+        Promise.resolve(promise).then(
+          (val) => {
+            signal.removeEventListener('abort', onAbort);
+            resolve(val);
+          },
+          (err) => {
+            signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      });
+    }
+
+    async function executeOnePoll(runForce, runIsBackground) {
+      const reqConvId = trackedConvId ?? '';
+      const reqGen = convGen;
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const sig = ctrl ? ctrl.signal : undefined;
+      activeAbort = ctrl;
+      if (ctrl) {
+        activeTimeoutTimer = setTimer(() => {
+          activeTimeoutTimer = null;
+          if (activeAbort === ctrl) {
+            activeAbort = null;
+            try {
+              ctrl.abort();
+            } catch {
+              // ignore
+            }
+          }
+        }, REQUEST_TIMEOUT_MS);
+      }
+      try {
+        const res = await raceAbort(
+          fetchState({
+            convId: reqConvId,
+            force: runForce,
+            signal: sig,
+            isBackground: Boolean(runIsBackground && !runForce),
+          }),
+          sig
+        );
+        if (reqGen !== convGen || reqConvId !== String(getConversationId() ?? '').trim()) {
+          return;
+        }
+        if (isHidden()) {
+          if (runForce) needsForcePoll = true;
+          return;
+        }
+        if (!res || !res.ok) {
+          refreshAges();
+          return;
+        }
+        const data = await raceAbort(res.json(), sig);
+        if (reqGen !== convGen || reqConvId !== String(getConversationId() ?? '').trim()) {
+          return;
+        }
+        if (isHidden()) {
+          if (runForce) needsForcePoll = true;
+          return;
+        }
+        const outcome = applyPayload(data, { convId: reqConvId, force: runForce }) || {};
+        if (outcome.reloaded) {
+          stoppedForReload = true;
+          pendingPoll = false;
+          return;
+        }
+        if (outcome.changed) {
+          fastBurstRemaining = BURST_FAST_POLLS;
+        }
+        refreshAges();
+      } catch {
+        if (!isHidden() && reqGen === convGen) {
+          refreshAges();
+        }
+      } finally {
+        if (activeTimeoutTimer !== null) {
+          clearTimer(activeTimeoutTimer);
+          activeTimeoutTimer = null;
+        }
+        if (activeAbort === ctrl) {
+          activeAbort = null;
+        }
+      }
+    }
+
+    function poll(force = false, { isBackground = false } = {}) {
+      if (stoppedForReload) return Promise.resolve();
+      clearPollTimer();
+      const switched = syncConversationIdentity(getConversationId());
+      if (switched) {
+        force = true;
+      }
+      if (isHidden()) {
+        if (force) needsForcePoll = true;
+        parkForHidden();
+        return drainPromise || Promise.resolve();
+      }
+      wasHidden = false;
+      pendingPoll = true;
+      if (force || needsForcePoll) {
+        pendingForce = true;
+        needsForcePoll = false;
+      }
+      if (!isBackground) {
+        pendingIsBackground = false;
+      }
+      if (!drainPromise) {
+        drainPromise = (async () => {
+          try {
+            while (pendingPoll && !stoppedForReload && !isHidden()) {
+              const runForce = pendingForce;
+              const runBg = pendingIsBackground && !runForce;
+              pendingPoll = false;
+              pendingForce = false;
+              pendingIsBackground = true;
+              await executeOnePoll(runForce, runBg);
+            }
+          } finally {
+            const leftForce = pendingForce;
+            pendingPoll = false;
+            pendingForce = false;
+            pendingIsBackground = true;
+            drainPromise = null;
+            if (stoppedForReload) {
+              clearPollTimer();
+              stopLiveTicker();
+              clearTransientTimers();
+            } else if (isHidden()) {
+              if (leftForce) needsForcePoll = true;
+              parkForHidden();
+            } else {
+              syncLiveTicker();
+              scheduleNextPoll();
+            }
+          }
+        })();
+      }
+      return drainPromise;
+    }
+
+    function wakeIfVisible() {
+      if (stoppedForReload) return false;
+      const switched = syncConversationIdentity(getConversationId());
+      if (isHidden()) {
+        parkForHidden();
+        return false;
+      }
+      if (!wasHidden && !switched) {
+        return false;
+      }
+      wasHidden = false;
+      fastBurstRemaining = BURST_FAST_POLLS;
+      refreshAges();
+      syncLiveTicker();
+      void poll(true, { isBackground: false });
+      return true;
+    }
+
+    function noteUserInteraction() {
+      if (stoppedForReload || isHidden()) return;
+      fastBurstRemaining = BURST_FAST_POLLS;
+      refreshAges();
+      if (!drainPromise && pollTimer !== null && !pollTimerDueFast) {
+        scheduleNextPoll();
+      }
+    }
+
+    function start() {
+      const initialCid = String(getConversationId() ?? '').trim();
+      trackedConvId = initialCid;
+      onConversationChanged(initialCid);
+      if (isHidden()) {
+        needsForcePoll = true;
+        parkForHidden();
+        return Promise.resolve();
+      }
+      wasHidden = false;
+      return poll(true, { isBackground: false });
+    }
+
+    function getDebugSnapshot() {
+      return {
+        trackedConvId,
+        convGen,
+        wasHidden,
+        needsForcePoll,
+        hasPollTimer: pollTimer !== null,
+        pollTimerDueFast,
+        hasLiveTicker: liveInterval !== null,
+        hasInFlight: drainPromise !== null,
+        hasActiveTimeout: activeTimeoutTimer !== null,
+        transientCount: transientTimers.size,
+      };
+    }
+
+    return {
+      start,
+      poll,
+      wakeIfVisible,
+      noteUserInteraction,
+      scheduleTransient,
+      syncLiveTicker,
+      getDebugSnapshot,
+    };
+  }
+
   globalThis.__councilPromptPreview = extractPromptIntentPreview;
   globalThis.__councilSplitVerdict = splitVerdictLeadAndRest;
+  globalThis.__councilFmtCompactAge = fmtCompactAge;
+  globalThis.__councilRefreshCompactAgeNodes = refreshCompactAgeNodes;
+  globalThis.__councilCreatePollScheduler = createBoardPollScheduler;
 
   globalThis.__codexRenderMarkdown = renderMarkdown;
   globalThis.__codexParseCleanTitle = parseCleanTitle;
@@ -384,7 +806,7 @@
   }
   syncHostTheme();
 
-  const UI_VERSION = '4.4.0';
+  const UI_VERSION = '4.4.1';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -512,16 +934,6 @@
     actionConfirmSlot: document.getElementById('action-confirm-slot'),
     detailHistory: document.getElementById('detail-history'),
   };
-
-  function fmtCompactAge(epochSec) {
-    if (!epochSec) return '';
-    const diff = Math.max(0, Math.floor(Date.now() / 1000 - epochSec));
-    if (diff < 60) return '刚刚';
-    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
-    const d = new Date(epochSec * 1000);
-    return `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')}`;
-  }
 
   function fmtShortTime(isoStr) {
     const s = String(isoStr || '').trim();
@@ -929,14 +1341,17 @@
         const showDot = dot.cls === 'live' || dot.cls === 'warn' || dot.cls === 'err';
         const shortCat = shortCategoryLabel(s.mode);
         const timeText = fmtCompactAge(s.updatedAt);
-        const metaParts = [showDot ? dot.label : shortCat, roundText, timeText].filter(Boolean).join(' · ');
+        const headMeta = [showDot ? dot.label : shortCat, roundText].filter(Boolean).join(' · ');
+        const ageHtml = s.updatedAt
+          ? `${headMeta ? ' · ' : ''}<span data-age-ts="${esc(s.updatedAt)}">${esc(timeText)}</span>`
+          : '';
 
         return `
           <button type="button" class="session-item ${active}" data-root-id="${esc(s.rootSessionId)}" title="${esc(cleanTitle)}">
             <div class="s-title">${esc(cleanTitle)}</div>
             <div class="s-meta">
               ${showDot ? `<span class="status-dot ${dot.cls}" aria-hidden="true"></span>` : ''}
-              <span>${esc(metaParts)}</span>
+              <span>${esc(headMeta)}${ageHtml}</span>
             </div>
           </button>
         `;
@@ -1721,51 +2136,81 @@
     }
   }
 
-  async function pollState(force = false) {
-    const convId = currentConversationId();
-    if (state.conversationId !== convId) {
-      state.conversationId = convId;
-      state.etag = '';
-      state.sessions = [];
-      state.activeTurn = null;
-      state.selectedRootId = null;
-      state.userReadingHistory = false;
-      state.lastAutoFocusedDispatchId = '';
-      state.followingDispatchId = '';
-      state.openDetailsKeys.clear();
-      state.topologyOverrideByRoot = {};
-      state.menuOpen = false;
-      state.techInfoOpen = false;
-      state.pendingConfirm = null;
-      state.listSig = '';
-      state.detailSig = '';
-      state.activeSig = '';
-      // Immediately clear stale DOM from any previous conversation before network round-trip
-      renderList(true);
-      renderActiveState(true);
-      renderDetail(true);
-      force = true;
-    }
+  function refreshCompactAges() {
+    refreshCompactAgeNodes(document.querySelectorAll('[data-age-ts]'));
+  }
 
-    const seq = ++state.pollSeq;
-    try {
+  // Closed or pre-warmed sidecar iframes in Antigravity have 0x0 bounds while document.hidden stays false.
+  function isPaneHidden() {
+    return Boolean(document.hidden || window.innerWidth === 0 || window.innerHeight === 0);
+  }
+
+  function resetConversationScopedState(nextConvId) {
+    state.conversationId = nextConvId;
+    state.etag = '';
+    state.sessions = [];
+    state.activeTurn = null;
+    state.selectedRootId = null;
+    state.userReadingHistory = false;
+    state.lastAutoFocusedDispatchId = '';
+    state.followingDispatchId = '';
+    state.openDetailsKeys.clear();
+    state.topologyOverrideByRoot = {};
+    state.menuOpen = false;
+    state.techInfoOpen = false;
+    state.pendingConfirm = null;
+    state.refreshError = '';
+    state.refreshNotice = '';
+    state.modeFilter = 'all';
+    state.searchQuery = '';
+    state.searchOpen = false;
+    if (els.searchInput) els.searchInput.value = '';
+    if (els.modeTabs) {
+      for (const el of els.modeTabs.querySelectorAll('.filter-tab')) {
+        el.classList.toggle('active', (el.getAttribute('data-mode') || 'all') === 'all');
+      }
+    }
+    state.listSig = '';
+    state.detailSig = '';
+    state.activeSig = '';
+    renderSettings(true);
+    renderList(true);
+    renderActiveState(true);
+    renderDetail(true);
+  }
+
+  const pollScheduler = createBoardPollScheduler({
+    isHidden: isPaneHidden,
+    getConversationId: currentConversationId,
+    onConversationChanged: resetConversationScopedState,
+    hasActiveTurn: () => Boolean(state.activeTurn),
+    tickLive: tickLiveTimers,
+    refreshAges: refreshCompactAges,
+    fetchState: ({ convId, force, signal, isBackground }) => {
       const qp = new URLSearchParams();
       if (convId) qp.set('conversationId', convId);
       if (!force && state.etag) qp.set('etag', state.etag);
       const qs = qp.toString() ? `?${qp.toString()}` : '';
-      const res = await apiFetch(`/api/state${qs}`);
-      if (!res.ok || seq < state.appliedSeq || convId !== currentConversationId()) return;
-      const data = await res.json();
+      const opts = {};
+      if (signal) opts.signal = signal;
+      if (isBackground) opts.headers = { 'X-Sidecar-Background-Poll': '1' };
+      return apiFetch(`/api/state${qs}`, opts);
+    },
+    applyPayload: (data, { convId, force }) => {
       if (data.uiVersion && data.uiVersion !== UI_VERSION) {
         window.location.reload();
-        return;
+        return { reloaded: true, changed: false };
       }
-      if (typeof data.conversationId === 'string' && data.conversationId && data.conversationId !== convId) {
-        return;
+      if (
+        typeof data.conversationId === 'string' &&
+        data.conversationId &&
+        data.conversationId !== convId
+      ) {
+        return { reloaded: false, changed: false };
       }
-      if (seq < state.appliedSeq || convId !== currentConversationId()) return;
-      state.appliedSeq = seq;
-      if (data.unchanged) return;
+      if (data.unchanged) {
+        return { reloaded: false, changed: false };
+      }
 
       const hadNoSessions = state.sessions.length === 0;
       state.etag = data.etag || '';
@@ -1802,9 +2247,12 @@
       renderActiveState(force);
       renderQuota(force);
       renderDetail(force);
-    } catch {
-      // ignore transient poll error
-    }
+      return { reloaded: false, changed: true };
+    },
+  });
+
+  function pollState(force = false) {
+    return pollScheduler.poll(force, { isBackground: !force });
   }
 
   els.acctToggle.addEventListener('click', () => {
@@ -1824,7 +2272,7 @@
     }
     renderSettings(true);
     if (state.searchOpen) {
-      setTimeout(() => els.searchInput.focus(), 20);
+      pollScheduler.scheduleTransient('search-focus', () => els.searchInput.focus(), 20);
     }
   });
 
@@ -1895,7 +2343,9 @@
           state.refreshError = data.error || '终止失败';
           renderQuota(true);
         }
-        setTimeout(() => pollState(true), 450);
+        pollScheduler.scheduleTransient('cancel-refresh', () => void pollState(true), 450, {
+          forcePollOnHide: true,
+        });
       } catch {
         state.refreshError = '终止请求异常';
         renderQuota(true);
@@ -1984,11 +2434,13 @@
   );
 
   if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(() => scheduleStickySync());
+    const ro = new ResizeObserver(() => {
+      pollScheduler.wakeIfVisible();
+      if (!isPaneHidden()) scheduleStickySync();
+    });
+    if (document.documentElement) ro.observe(document.documentElement);
     ro.observe(els.detailPane);
     ro.observe(els.detailHistory);
-  } else {
-    window.addEventListener('resize', () => scheduleStickySync(), { passive: true });
   }
 
   async function executeSessionAction(sessionId, action, confirmDelete = false) {
@@ -2090,7 +2542,7 @@
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(txt).then(() => {
           rawCopyBtn.textContent = '已复制';
-          setTimeout(() => {
+          pollScheduler.scheduleTransient('raw-copy-reset', () => {
             rawCopyBtn.textContent = orig;
           }, 1100);
         });
@@ -2109,7 +2561,7 @@
       navigator.clipboard.writeText(text).then(() => {
         copyBtn.innerHTML = ICONS.check;
         copyBtn.classList.add('copied');
-        setTimeout(() => {
+        pollScheduler.scheduleTransient(`turn-copy-${tIdx}-${field}`, () => {
           copyBtn.innerHTML = ICONS.copy;
           copyBtn.classList.remove('copied');
         }, 1200);
@@ -2184,7 +2636,39 @@
     }
   });
 
-  pollState(true);
-  setInterval(() => pollState(false), 2500);
-  setInterval(tickLiveTimers, 1000);
+  document.addEventListener('visibilitychange', () => {
+    pollScheduler.wakeIfVisible();
+  });
+  window.addEventListener(
+    'resize',
+    () => {
+      const woke = pollScheduler.wakeIfVisible();
+      if (!woke && !isPaneHidden()) scheduleStickySync();
+    },
+    { passive: true }
+  );
+  window.addEventListener('focus', () => {
+    if (!pollScheduler.wakeIfVisible()) {
+      pollScheduler.noteUserInteraction();
+    }
+  });
+  window.addEventListener('pageshow', () => {
+    pollScheduler.wakeIfVisible();
+  });
+  document.addEventListener(
+    'pointerdown',
+    () => {
+      pollScheduler.noteUserInteraction();
+    },
+    { passive: true }
+  );
+  document.addEventListener(
+    'keydown',
+    () => {
+      pollScheduler.noteUserInteraction();
+    },
+    { passive: true }
+  );
+
+  void pollScheduler.start();
 })();

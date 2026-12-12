@@ -39,8 +39,13 @@ class CodexDispatchV23Tests(unittest.TestCase):
         cd.QUOTA_CACHE_FILE = self.td / "quota-cache.json"
         cd.SETTINGS_FILE = self.td / "settings.json"
         cd.LOCK_FILE = self.td / "dispatch.lock"
+        self._orig_agy_conv = os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
 
     def tearDown(self) -> None:
+        if self._orig_agy_conv is not None:
+            os.environ["ANTIGRAVITY_CONVERSATION_ID"] = self._orig_agy_conv
+        else:
+            os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         (
             cd.DATA_DIR,
             cd.HISTORY_FILE,
@@ -858,6 +863,230 @@ class CodexDispatchV23Tests(unittest.TestCase):
         )
         self.assertEqual(cross_rm.returncode, cd.EXIT_USAGE)
         self.assertIn("another Antigravity conversation", cross_rm.stderr)
+
+        # 4. Scoped `cleanup --action archive` persists `agy_conversation_id` on lifecycle record, and refuses shared roots without --force-shared!
+        local_sid = "local-conv-scoped-thread"
+        cd.append_history_record(
+            {
+                "dispatch_id": "d-local-scoped",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": local_sid,
+                "root_session_id": local_sid,
+                "agy_conversation_id": conv_a,
+                "title": "[研讨] 本地会话归档标识持久化",
+                "prompt": "p",
+                "response": "r",
+            }
+        )
+        ok_arch = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "cleanup",
+                "--session",
+                local_sid,
+                "--action",
+                "archive",
+                "--source",
+                "agy_sync",
+                "--conversation",
+                conv_a,
+            ],
+            env=self._subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(ok_arch.returncode, 0, ok_arch.stderr)
+        _, recs_after_arch = cd._read_history_records_locked()
+        self.assertEqual(recs_after_arch[-1]["mode"], "lifecycle")
+        self.assertEqual(recs_after_arch[-1]["agy_conversation_id"], conv_a)
+
+        # Now if conv_b also shares `local_sid`, scoped agy_sync cleanup for conv_a refuses to mutate the shared root!
+        cd.append_history_record(
+            {
+                "dispatch_id": "d-local-shared-b",
+                "mode": "resume",
+                "status": "ok",
+                "session_id": local_sid,
+                "root_session_id": local_sid,
+                "agy_conversation_id": conv_b,
+                "title": "[研讨] 共享后拒绝单边自动隐藏",
+                "prompt": "p2",
+                "response": "r2",
+            }
+        )
+        shared_hide = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "cleanup",
+                "--session",
+                local_sid,
+                "--action",
+                "hide",
+                "--source",
+                "agy_sync",
+                "--conversation",
+                conv_a,
+            ],
+            env=self._subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(shared_hide.returncode, cd.EXIT_USAGE)
+        self.assertIn("shared across multiple conversations", shared_hide.stderr)
+
+        # 5. Unowned legacy history rejects conversation-scoped `--conversation` cleanup (never binds legacy thread to conv_b)!
+        legacy_sid = "legacy-no-conv-thread"
+        cd.append_history_record(
+            {
+                "dispatch_id": "d-legacy-unowned",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": legacy_sid,
+                "root_session_id": legacy_sid,
+                "title": "[研讨] 旧版无会话 ID 议题",
+                "prompt": "legacy p",
+                "response": "legacy r",
+            }
+        )
+        claim_unowned = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "cleanup",
+                "--session",
+                legacy_sid,
+                "--action",
+                "archive",
+                "--conversation",
+                conv_b,
+            ],
+            env=self._subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(claim_unowned.returncode, cd.EXIT_USAGE)
+        self.assertIn("another Antigravity conversation", claim_unowned.stderr)
+
+        # 6. Mid-flight UUID thread race: if a single-conversation UUID root becomes shared during `thread/read`,
+        # `cmd_cleanup` must re-verify ownership under `history_file_lock` BEFORE sending `thread/archive` RPC!
+        uuid_sid = "01a26a00-0000-7000-8000-000000000099"
+        cd.append_history_record(
+            {
+                "dispatch_id": "d-uuid-race-a",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": uuid_sid,
+                "root_session_id": uuid_sid,
+                "agy_conversation_id": conv_a,
+                "title": "[研讨] UUID 在途共享竞态核验",
+                "prompt": "p",
+                "response": "r",
+            }
+        )
+        rpc_calls: list[str] = []
+
+        class _MidFlightSharingClient:
+            def __init__(self, _bin: str) -> None:
+                pass
+
+            def __enter__(self) -> "_MidFlightSharingClient":
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def call(self, method: str, params: dict, timeout_sec: float = 6.0) -> dict:
+                rpc_calls.append(method)
+                if method == "thread/read":
+                    # Simulate another conversation sharing this root right during `thread/read`!
+                    cd.append_history_record(
+                        {
+                            "dispatch_id": "d-uuid-race-b",
+                            "mode": "resume",
+                            "status": "ok",
+                            "session_id": uuid_sid,
+                            "root_session_id": uuid_sid,
+                            "agy_conversation_id": conv_b,
+                            "title": "[研讨] 在途并入会话 B",
+                            "prompt": "p2",
+                            "response": "r2",
+                        }
+                    )
+                    return {"result": {"thread": {"id": params["threadId"], "status": {"type": "idle"}}}}
+                return {"result": {}}
+
+        race_args = cd.build_parser().parse_args(
+            [
+                "cleanup",
+                "--session",
+                uuid_sid,
+                "--action",
+                "archive",
+                "--source",
+                "agy_sync",
+                "--conversation",
+                conv_a,
+            ]
+        )
+        with mock.patch.object(cd, "find_codex_bin", return_value="/usr/bin/true"), mock.patch.object(
+            cd, "AppServerClient", _MidFlightSharingClient
+        ):
+            rc = cd.cmd_cleanup(race_args)
+        self.assertEqual(rc, cd.EXIT_USAGE)
+        self.assertEqual(rpc_calls, ["thread/read"], "thread/archive RPC must never fire if ownership changed mid-flight")
+
+        # Also verify unscoped `delete_both --confirm-delete` without --conversation refuses if root became shared during `thread/read`!
+        uuid_del_sid = "01a26a00-0000-7000-8000-000000000098"
+        cd.append_history_record(
+            {
+                "dispatch_id": "d-uuid-del-a",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": uuid_del_sid,
+                "root_session_id": uuid_del_sid,
+                "agy_conversation_id": conv_a,
+                "title": "[研讨] delete_both 在途共享保护",
+                "prompt": "p",
+                "response": "r",
+            }
+        )
+        del_rpc_calls: list[str] = []
+
+        class _MidFlightDeleteSharingClient(_MidFlightSharingClient):
+            def call(self, method: str, params: dict, timeout_sec: float = 6.0) -> dict:
+                del_rpc_calls.append(method)
+                if method == "thread/read":
+                    cd.append_history_record(
+                        {
+                            "dispatch_id": "d-uuid-del-b",
+                            "mode": "resume",
+                            "status": "ok",
+                            "session_id": uuid_del_sid,
+                            "root_session_id": uuid_del_sid,
+                            "agy_conversation_id": conv_b,
+                            "title": "[研讨] delete_both 期间并入会话 B",
+                            "prompt": "p2",
+                            "response": "r2",
+                        }
+                    )
+                    return {"result": {"thread": {"id": params["threadId"], "status": {"type": "idle"}}}}
+                return {"result": {}}
+
+        del_args = cd.build_parser().parse_args(
+            ["cleanup", "--session", uuid_del_sid, "--action", "delete_both", "--confirm-delete"]
+        )
+        with mock.patch.object(cd, "find_codex_bin", return_value="/usr/bin/true"), mock.patch.object(
+            cd, "AppServerClient", _MidFlightDeleteSharingClient
+        ):
+            rc_del = cd.cmd_cleanup(del_args)
+        self.assertEqual(rc_del, cd.EXIT_ERROR)
+        self.assertEqual(del_rpc_calls, ["thread/read"], "thread/delete RPC must never fire if root became shared mid-flight")
 
 
 if __name__ == "__main__":

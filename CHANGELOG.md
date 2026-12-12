@@ -2,6 +2,13 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.4.1] - 2026-12-12
+
+### Changed
+- **Demand-driven backend lifecycle reconciliation (`council_board/main.mjs`)**: replaced the permanent 18s background timer loop with a request-driven lifecycle controller (`createLifecycleSyncController`) that performs routine checks on `/api/state` demand (>=60s cooldown), restricts 18s fast follow-ups strictly to `pendingRoots` with per-root `busyRetries` caps, prunes redundant Language Server RPCs on manually archived/hidden sessions, serializes `/api/settings` writes with generation-guarded auto-sync toggling, and registers zero periodic business timers when idle.
+- **Visibility-aware single-flight adaptive frontend polling (`council_board/app.js`)**: replaced permanent `2.5s` poll and `1s` ticker intervals with `createBoardPollScheduler`—pausing all business timers and aborting in-flight `/api/state` fetches when hidden (`document.hidden` or `0x0` sidecar iframe bounds), decoupling synchronous `conversationId` resets ahead of hidden/single-flight guards, polling at `1.5s` during live turns and `~4s` when visibly idle, and refreshing `[data-age-ts]` relative timestamps in place across `unchanged` responses.
+- **Scoped lifecycle replay & shared-root safety**: prevented conversation-scoped `lifecycle` records from falling back to unrelated conversations sharing a `rootSessionId`, and guarded multi-conversation shared roots against single-scan 3-strike accumulation.
+
 ## [4.4.0] - 2026-12-12
 
 ### Changed

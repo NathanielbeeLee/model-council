@@ -14,7 +14,9 @@ const {
   buildCleanChildEnv,
   cancelVerifiedActiveTurn,
   conversationScopeKey,
+  createLifecycleSyncController,
   decideGroupLifecycleSync,
+  enqueueBoardSettingsUpdate,
   isValidConversationId,
   mergeActiveTurnIntoSessions,
   readActiveTurn,
@@ -31,6 +33,9 @@ const renderMarkdown = globalThis.__codexRenderMarkdown;
 const parseCleanTitle = globalThis.__codexParseCleanTitle;
 const formatModelWithEffort = globalThis.__codexFormatModelWithEffort;
 const stripLeadVerdictPrefix = globalThis.__councilStripLeadPrefix;
+const fmtCompactAge = globalThis.__councilFmtCompactAge;
+const refreshCompactAgeNodes = globalThis.__councilRefreshCompactAgeNodes;
+const createBoardPollScheduler = globalThis.__councilCreatePollScheduler;
 
 test('Markdown renderer: GFM tables with escaped pipes & inline code, blockquotes, hr, ol/ul, and XSS safety', () => {
   const md = [
@@ -610,4 +615,739 @@ test('v4.4: strict per-conversation isolation for sessions, active turns, ETags 
   } finally {
     rmSync(td, { recursive: true, force: true });
   }
+});
+
+function createFakeTimerHarness(startMs = 1_700_000_000_000) {
+  let nowMs = startMs;
+  let nextId = 0; // Deliberately starts at 0 to verify `timer !== null` handling!
+  const tasks = new Map();
+
+  function scheduleTask(fn, delayMs, repeat = false) {
+    const id = nextId++;
+    tasks.set(id, { id, fn, due: nowMs + Math.max(0, Number(delayMs) || 0), delayMs, repeat });
+    return id;
+  }
+
+  function clearTask(id) {
+    tasks.delete(id);
+  }
+
+  async function flushMicrotasks() {
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+    }
+  }
+
+  async function advance(ms) {
+    await flushMicrotasks();
+    const target = nowMs + ms;
+    while (true) {
+      let earliest = null;
+      for (const t of tasks.values()) {
+        if (t.due <= target && (!earliest || t.due < earliest.due || (t.due === earliest.due && t.id < earliest.id))) {
+          earliest = t;
+        }
+      }
+      if (!earliest) break;
+      nowMs = earliest.due;
+      if (earliest.repeat) {
+        earliest.due = nowMs + Math.max(1, Number(earliest.delayMs) || 1);
+      } else {
+        tasks.delete(earliest.id);
+      }
+      await earliest.fn();
+      await flushMicrotasks();
+    }
+    nowMs = target;
+    await flushMicrotasks();
+  }
+
+  return {
+    now: () => nowMs,
+    setTimeout: (fn, ms) => scheduleTask(fn, ms, false),
+    clearTimeout: clearTask,
+    setInterval: (fn, ms) => scheduleTask(fn, ms, true),
+    clearInterval: clearTask,
+    activeTimerCount: () => tasks.size,
+    advance,
+  };
+}
+
+test('v4.4.1 Backend zero-wakeup lifecycle controller: B1-B7 scoped replay, shared-root guard, fast-retry convergence & toggle races', async () => {
+  const convA = '11111111-1111-4111-8111-111111111111';
+  const convB = '22222222-2222-4222-8222-222222222222';
+  const convC = '33333333-3333-4333-8333-333333333333';
+
+  // B1: Lifecycle record specifying convB when only convA has a group MUST NOT hide convA!
+  const td = mkdtempSync(join(tmpdir(), 'council-board-v441-b1-'));
+  try {
+    const paths = resolveDataPaths(td);
+    const ts = Date.now() / 1000;
+    const rows = [
+      {
+        ts: ts - 10,
+        dispatch_id: 'd-a',
+        mode: 'discuss',
+        status: 'ok',
+        session_id: 'root-r',
+        root_session_id: 'root-r',
+        agy_conversation_id: convA,
+        title: '[研讨] 会话 A',
+        prompt: 'p',
+        response: 'r',
+      },
+      {
+        ts: ts - 5,
+        dispatch_id: 'life-b',
+        mode: 'lifecycle',
+        lifecycle_action: 'hidden',
+        lifecycle_source: 'manual',
+        session_id: 'root-r',
+        root_session_id: 'root-r',
+        agy_conversation_id: convB,
+      },
+    ];
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const parsed1 = readSessions({}, paths);
+    assert.equal(parsed1.sessions.length, 1, 'Orphan lifecycle record for convB must never hide convA');
+    assert.equal(parsed1.sessions[0].hidden, false);
+    assert.equal(parsed1.sessions[0].isSharedRoot, false);
+
+    // Three conversations sharing one rootSessionId are marked isSharedRoot and skipped by auto-sync
+    const sharedRows = [convA, convB, convC].map((cid, i) => ({
+      ts: ts - 30 + i,
+      dispatch_id: `d-sh-${i}`,
+      mode: 'discuss',
+      status: 'ok',
+      session_id: 'root-shared',
+      root_session_id: 'root-shared',
+      agy_conversation_id: cid,
+      title: `[研讨] 共享 ${i}`,
+      prompt: 'p',
+      response: 'r',
+    }));
+    writeFileSync(paths.historyFile, sharedRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const parsedShared = readSessions({}, paths);
+    assert.equal(parsedShared.allSessions.length, 3);
+    assert.ok(parsedShared.allSessions.every((g) => g.isSharedRoot === true));
+
+    // P1-3 regression: an unscoped legacy lifecycle `hidden` record on a multi-conversation shared root MUST NOT hide A, B, or C!
+    const sharedWithUnscopedHide = [
+      ...sharedRows,
+      {
+        ts: ts - 1,
+        dispatch_id: 'life-unscoped',
+        mode: 'lifecycle',
+        lifecycle_action: 'hidden',
+        lifecycle_source: 'agy_sync',
+        session_id: 'root-shared',
+        root_session_id: 'root-shared',
+      },
+    ];
+    writeFileSync(paths.historyFile, sharedWithUnscopedHide.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const parsedSharedAfterUnscoped = readSessions({}, paths);
+    assert.equal(
+      parsedSharedAfterUnscoped.sessions.length,
+      3,
+      'Unscoped lifecycle hidden record must never broadcast across multi-conversation shared roots'
+    );
+
+    // P1 isolation regression: a lifecycle record carrying `agy_conversation_id` MUST NEVER retroactively bind unowned legacy history to convB!
+    const unownedRows = [
+      {
+        ts: ts - 10,
+        dispatch_id: 'd-legacy',
+        mode: 'discuss',
+        status: 'ok',
+        session_id: 'legacy-unowned-sid',
+        root_session_id: 'legacy-unowned-sid',
+        title: '[研讨] 旧版无会话归属历史',
+        prompt: 'secret legacy prompt',
+        response: 'legacy resp',
+      },
+      {
+        ts: ts - 2,
+        dispatch_id: 'life-claim-b',
+        mode: 'lifecycle',
+        lifecycle_action: 'unarchived',
+        lifecycle_source: 'manual',
+        session_id: 'legacy-unowned-sid',
+        root_session_id: 'legacy-unowned-sid',
+        agy_conversation_id: convB,
+      },
+    ];
+    writeFileSync(paths.historyFile, unownedRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const stConvB = buildBoardState('', paths, () => false, {
+      conversationId: convB,
+      strictConversationScope: true,
+    });
+    assert.equal(
+      stConvB.sessions.length,
+      0,
+      'Lifecycle record must never retroactively assign unowned legacy history to convB'
+    );
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+
+  // Controller tests: idle zero-timer parking, manual RPC skip, shared-root skip, B2 staggered permanent failures, B3 per-root busy isolation
+  {
+    const clock = createFakeTimerHarness();
+    let autoSync = true;
+    let sessions = [
+      {
+        rootSessionId: 'r-shared',
+        isSharedRoot: true,
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convA],
+      },
+      {
+        rootSessionId: 'r-shared',
+        isSharedRoot: true,
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convB],
+      },
+      {
+        rootSessionId: 'r-shared',
+        isSharedRoot: true,
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convC],
+      },
+      {
+        rootSessionId: 'r-manual-arch',
+        isSharedRoot: false,
+        isLive: false,
+        archived: true,
+        hidden: false,
+        lifecycleSource: 'manual',
+        agyConversationIds: ['44444444-4444-4444-8444-444444444444'],
+      },
+      {
+        rootSessionId: 'r-alive',
+        isSharedRoot: false,
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convA],
+      },
+    ];
+    const probeCalls = [];
+    const cleanupCalls = [];
+    let probeBehavior = () => ({ state: 'alive', archived: false });
+    let cleanupBehavior = () => ({ ok: true });
+
+    const ctrl = createLifecycleSyncController({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      resolveDataPaths: () => ({}),
+      readSettings: () => ({ auto_sync_lifecycle: autoSync }),
+      getParsedHistoryAndQuota: () => ({ allSessions: sessions, knownDispatchIds: new Set() }),
+      listAllLiveActiveTurns: () => [],
+      getLsEnv: () => ({ lsOrigin: 'http://127.0.0.1:50000', csrfToken: 'tok', convsDir: '/tmp' }),
+      isConvsDirHealthy: () => true,
+      probeConversation: async (cid) => {
+        probeCalls.push(cid);
+        return await probeBehavior(cid);
+      },
+      runCleanup: async (payload) => {
+        cleanupCalls.push(payload);
+        return await cleanupBehavior(payload);
+      },
+    });
+
+    ctrl.start();
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, true);
+    await clock.advance(4000);
+
+    // Only `r-alive` (convA) was probed! Shared root & manual-archived session made 0 RPCs, and 0 timers remain!
+    assert.deepEqual(probeCalls, [convA]);
+    assert.equal(cleanupCalls.length, 0);
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, false);
+    assert.equal(clock.activeTimerCount(), 0, 'Idle backend must register zero business timers');
+
+    // Continuous `/api/state` polling within 60s schedules nothing; after 60s schedules one 1200ms demand sync without postponing it
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true });
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, false);
+    await clock.advance(60_000);
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true });
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, true);
+    await clock.advance(600);
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true }); // Must NOT postpone remaining 600ms!
+    await clock.advance(600);
+    assert.equal(probeCalls.length, 2);
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, false);
+
+    // B2: Two staggered permanent non-busy hide failures (`r-fail-a` at strike 2, `r-fail-b` at strike 1) MUST converge to 0 timers!
+    sessions = [
+      {
+        rootSessionId: 'r-fail-a',
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convA],
+      },
+      {
+        rootSessionId: 'r-fail-b',
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convB],
+      },
+    ];
+    let bStartedMissing = false;
+    probeBehavior = (cid) => {
+      if (cid === convA) return { state: 'confirmed_missing' };
+      return bStartedMissing ? { state: 'confirmed_missing' } : { state: 'alive', archived: false };
+    };
+    cleanupBehavior = () => ({ ok: false, busy: false, error: 'permanent failure' });
+
+    await clock.advance(60_000);
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true });
+    await clock.advance(1200); // Cycle 1 (full): A=1, B=alive
+    assert.deepEqual(ctrl.getDebugSnapshot().strikes, { 'r-fail-a': 1 });
+
+    await clock.advance(18_000); // Cycle 2 (fast): A=2 (38.8s elapsed since last full scan)
+    assert.deepEqual(ctrl.getDebugSnapshot().strikes, { 'r-fail-a': 2 });
+
+    // Before the next 18s fast timer fires, 60s full-scan cooldown expires if A hit 1 busy deferral first:
+    // Let A hit 1 busy deferral at strike 3 (+18s -> 37.2s), keeping A pending, then at +24s (>=60s since full scan)
+    // `/api/state` upgrades to a full scan where A permanently fails AND B enters at strike 1!
+    let aOnceBusy = true;
+    cleanupBehavior = (payload) => {
+      if (payload.sessionId === 'r-fail-a' && aOnceBusy) {
+        aOnceBusy = false;
+        return { ok: false, busy: true };
+      }
+      return { ok: false, busy: false, error: 'permanent failure' };
+    };
+    await clock.advance(18_000); // Cycle 3 (fast): A=3 -> busy #1 -> A stays pending (36s since full scan)
+    assert.deepEqual(ctrl.getDebugSnapshot().pendingRoots, ['r-fail-a']);
+
+    // Advance 25s: at +18s A permanently fails & drops, then at +25s (>60s since full scan) trigger full scan with both A & B missing -> A=1, B=1;
+    // Better yet, trigger `syncEnabled(false)`? No — upgrade fast timer at +24s? At +18s fast timer runs first.
+    // Let's make A busy twice (18s + 18s + 18s = 54s), then 7s later (61s since full scan!) noteStatePoll upgrades the pending 18s fast timer to a 1.2s FULL scan where A permanently fails and B gets strike 1!
+    aOnceBusy = true;
+    await clock.advance(18_000); // Cycle 4 (fast, 54s since full scan): A busy #2 -> schedules 18s fast timer (due at 72s)
+    bStartedMissing = true;
+    await clock.advance(7_000); // Now 61s since full scan, while fast timer is still 11s away!
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true }); // Upgrades pending fast timer to 1.2s FULL scan!
+    await clock.advance(1200); // Full scan runs: A hits permanent failure & drops; B gets strike 1!
+    assert.deepEqual(ctrl.getDebugSnapshot().strikes, { 'r-fail-b': 1 });
+
+    await clock.advance(18_000); // Fast scan: ONLY B is scanned (B=2); A is NOT re-probed!
+    assert.deepEqual(ctrl.getDebugSnapshot().strikes, { 'r-fail-b': 2 });
+
+    await clock.advance(18_000); // Fast scan: B=3 -> permanent failure -> dropped!
+    assert.deepEqual(ctrl.getDebugSnapshot().strikes, {});
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, false, 'Staggered permanent hide failures must converge to 0 timers');
+    assert.equal(clock.activeTimerCount(), 0);
+
+    // B3: A hits busy beyond maxBusyRetries (3), while B gets its first missing strike -> B still completes 3-strike hide!
+    sessions = [
+      {
+        rootSessionId: 'r-busy-a',
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convA],
+      },
+      {
+        rootSessionId: 'r-miss-b',
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convB],
+      },
+    ];
+    let bMissingNow = false;
+    probeBehavior = (cid) => {
+      if (cid === convA) return { state: 'confirmed_missing' };
+      return bMissingNow ? { state: 'confirmed_missing' } : { state: 'alive', archived: false };
+    };
+    const bHides = [];
+    cleanupBehavior = (payload) => {
+      if (payload.sessionId === 'r-busy-a') return { ok: false, busy: true };
+      bHides.push(payload);
+      return { ok: true };
+    };
+
+    await clock.advance(60_000);
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true });
+    await clock.advance(1200); // Full scan (T=0): A strike #1
+    await clock.advance(18_000); // Fast #1 (T=18s): A strike #2
+    await clock.advance(18_000); // Fast #2 (T=36s): A strike #3 -> hide returns busy #1
+    await clock.advance(18_000); // Fast #3 (T=54s): A strike #3 -> hide returns busy #2 (schedules Fast #4 at T=72s)
+    // At T=61s (>60s since full scan, before T=72s fast timer!), B turns missing and `/api/state` upgrades to FULL scan!
+    bMissingNow = true;
+    await clock.advance(7_000);
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true });
+    await clock.advance(1200); // Full scan (T=62.2s): A hits busy #3, B gets strike #1
+    assert.deepEqual(ctrl.getDebugSnapshot().pendingRoots, ['r-busy-a', 'r-miss-b']);
+    await clock.advance(18_000); // Fast (T=80.2s): A hits busy #4 (>3 -> evicted!), B gets strike #2!
+    assert.deepEqual(ctrl.getDebugSnapshot().pendingRoots, ['r-miss-b']);
+    await clock.advance(18_000); // Fast (T=98.2s): B gets strike #3 -> hide succeeds!
+    assert.equal(bHides.length, 1);
+    assert.equal(bHides[0].action, 'hide');
+    assert.equal(bHides[0].conversationId, convB, 'Auto-sync cleanup must pass target conversationId');
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, false);
+
+    // P1-2 regression: A and B simultaneously need `archive`, A returns `busy` while B is free -> B MUST still archive immediately!
+    sessions = [
+      {
+        rootSessionId: 'r-sim-busy-a',
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convA],
+      },
+      {
+        rootSessionId: 'r-sim-free-b',
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convB],
+      },
+    ];
+    probeBehavior = () => ({ state: 'alive', archived: true });
+    const simArchived = [];
+    cleanupBehavior = (payload) => {
+      if (payload.sessionId === 'r-sim-busy-a') return { ok: false, busy: true };
+      simArchived.push(payload.sessionId);
+      return { ok: true };
+    };
+    await clock.advance(60_000);
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true });
+    await clock.advance(1200);
+    assert.deepEqual(simArchived, ['r-sim-free-b'], 'Busy lock on A must never skip or starve B cleanup');
+    assert.deepEqual(ctrl.getDebugSnapshot().pendingRoots, ['r-sim-busy-a']);
+  }
+
+  // B4, B5, B6 & B7: In-flight probe generation cancellation (off->on & off->on->off), serialized settings writes, and throw recovery
+  {
+    const clock = createFakeTimerHarness();
+    let autoSync = true;
+    let releaseProbe = null;
+    let cleanupCount = 0;
+    let shouldThrow = false;
+
+    const ctrl = createLifecycleSyncController({
+      now: clock.now,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      resolveDataPaths: () => ({}),
+      readSettings: () => ({ auto_sync_lifecycle: autoSync }),
+      getParsedHistoryAndQuota: () => {
+        if (shouldThrow) throw new Error('simulated parse failure');
+        return {
+          allSessions: [
+            {
+              rootSessionId: 'r-toggle',
+              isLive: false,
+              archived: false,
+              hidden: false,
+              lifecycleSource: '',
+              agyConversationIds: [convA],
+            },
+          ],
+          knownDispatchIds: new Set(),
+        };
+      },
+      listAllLiveActiveTurns: () => [],
+      getLsEnv: () => ({ lsOrigin: 'http://127.0.0.1:50000', csrfToken: 'tok', convsDir: '/tmp' }),
+      isConvsDirHealthy: () => true,
+      probeConversation: () =>
+        new Promise((resolve) => {
+          releaseProbe = resolve;
+        }),
+      runCleanup: async () => {
+        cleanupCount += 1;
+        return { ok: true };
+      },
+    });
+
+    ctrl.start();
+    await clock.advance(4000); // Cycle 1 starts and pauses inside `probeConversation`
+    assert.equal(ctrl.getDebugSnapshot().running, true);
+
+    // B4: Toggle off -> on while old probe is in-flight
+    autoSync = false;
+    ctrl.syncEnabled(false);
+    autoSync = true;
+    ctrl.syncEnabled(true);
+    ctrl.noteStatePoll({ auto_sync_lifecycle: true }); // Must not double-schedule while running!
+
+    // Resolve old probe with archive-triggering result: old generation must NOT run cleanup, and must schedule exactly 1 new 1200ms cycle
+    releaseProbe({ state: 'alive', archived: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(cleanupCount, 0, 'Invalidated generation must never submit cleanup');
+    assert.equal(ctrl.getDebugSnapshot().running, false);
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, true);
+    assert.equal(clock.activeTimerCount(), 1);
+
+    // Start the newly scheduled cycle, then test B5: off -> on -> off mid-probe
+    await clock.advance(1200);
+    assert.equal(ctrl.getDebugSnapshot().running, true);
+    autoSync = false;
+    ctrl.syncEnabled(false);
+    autoSync = true;
+    ctrl.syncEnabled(true);
+    autoSync = false;
+    ctrl.syncEnabled(false);
+    releaseProbe({ state: 'confirmed_missing' });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(ctrl.getDebugSnapshot().running, false);
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, false);
+    assert.deepEqual(ctrl.getDebugSnapshot().strikes, {});
+    assert.equal(clock.activeTimerCount(), 0);
+
+    // B6: Concurrent `/api/settings` updates serialize cleanly via enqueueBoardSettingsUpdate
+    const order = [];
+    let resolveFirstSave;
+    const firstGate = new Promise((r) => {
+      resolveFirstSave = r;
+    });
+    const fakeUpdater = async (payload) => {
+      order.push(`start:${payload.auto_sync_lifecycle}`);
+      if (payload.auto_sync_lifecycle === false) {
+        await firstGate;
+      }
+      autoSync = payload.auto_sync_lifecycle;
+      order.push(`done:${payload.auto_sync_lifecycle}`);
+      return { ok: true, settings: { auto_sync_lifecycle: autoSync } };
+    };
+    const pOff = enqueueBoardSettingsUpdate(
+      { auto_sync_lifecycle: false },
+      (s) => ctrl.syncEnabled(s.auto_sync_lifecycle),
+      fakeUpdater
+    );
+    const pOn = enqueueBoardSettingsUpdate(
+      { auto_sync_lifecycle: true },
+      (s) => ctrl.syncEnabled(s.auto_sync_lifecycle),
+      fakeUpdater
+    );
+    resolveFirstSave();
+    await Promise.all([pOff, pOn]);
+    assert.deepEqual(order, ['start:false', 'done:false', 'start:true', 'done:true']);
+    assert.equal(ctrl.getDebugSnapshot().enabled, true);
+
+    // B7: Exception inside cycle releases `running` and leaves no zombie timer
+    shouldThrow = true;
+    await clock.advance(1200);
+    assert.equal(ctrl.getDebugSnapshot().running, false);
+    assert.equal(ctrl.getDebugSnapshot().hasTimer, false);
+  }
+});
+
+test('v4.4.1 Frontend zero-wakeup poll scheduler: 0x0 boot, hidden A->B->C, F1-F5 single-flight/timeout/wake & 3m unchanged age refresh', async () => {
+  const clock = createFakeTimerHarness();
+  let hidden = true; // Boot in pre-warmed 0x0 hidden state!
+  let currentConv = 'conv-a';
+  let activeTurnPresent = false;
+  const resetHistory = [];
+  const fetchCalls = [];
+  const appliedPayloads = [];
+  let liveTicks = 0;
+  let reloaded = false;
+  let fetchResponder = async ({ convId, force, isBackground }) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: false, conversationId: convId, force, isBackground }),
+  });
+
+  const ageNodes = [{ dataset: { ageTs: String(Math.floor(clock.now() / 1000) - 10) }, textContent: '刚刚' }];
+
+  const sched = createBoardPollScheduler({
+    isHidden: () => hidden,
+    getConversationId: () => currentConv,
+    onConversationChanged: (cid) => {
+      resetHistory.push(cid);
+    },
+    hasActiveTurn: () => activeTurnPresent,
+    tickLive: () => {
+      liveTicks += 1;
+    },
+    refreshAges: () => {
+      refreshCompactAgeNodes(ageNodes, clock.now());
+    },
+    fetchState: (req) => {
+      fetchCalls.push(req);
+      return fetchResponder(req);
+    },
+    applyPayload: (data) => {
+      if (data.uiVersion && data.uiVersion !== '4.4.1') {
+        reloaded = true;
+        return { reloaded: true, changed: false };
+      }
+      if (data.unchanged) {
+        return { reloaded: false, changed: false };
+      }
+      appliedPayloads.push(data);
+      return { reloaded: false, changed: true };
+    },
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+
+  // 1. 0x0 pre-warmed boot: zero fetches, zero timers!
+  await sched.start();
+  assert.equal(fetchCalls.length, 0, 'Pre-warmed 0x0 iframe must issue zero /api/state requests');
+  assert.equal(clock.activeTimerCount(), 0, 'Hidden pane must have zero timers');
+
+  // 2. Hidden conversation switches A -> B -> C clear state immediately without network polling
+  currentConv = 'conv-b';
+  await sched.poll(true);
+  currentConv = 'conv-c';
+  await sched.poll(true);
+  assert.deepEqual(resetHistory, ['conv-a', 'conv-b', 'conv-c']);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(clock.activeTimerCount(), 0);
+
+  // 3. F5: Burst of resize + focus + pageshow on wakeup issues ONLY ONE forced fetch for conv-c!
+  hidden = false;
+  assert.equal(sched.wakeIfVisible(), true);
+  assert.equal(sched.wakeIfVisible(), false);
+  assert.equal(sched.wakeIfVisible(), false);
+  await clock.advance(0);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].convId, 'conv-c');
+  assert.equal(fetchCalls[0].force, true);
+  assert.equal(fetchCalls[0].isBackground, false);
+  assert.equal(appliedPayloads.length, 1);
+  assert.equal(appliedPayloads[0].conversationId, 'conv-c');
+
+  // 4. Relative age updates from '刚刚' to '3m' across `unchanged: true` polls without rebuilding list
+  fetchResponder = async ({ convId }) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: true, conversationId: convId, uiVersion: '4.4.1' }),
+  });
+  await clock.advance(180_000);
+  assert.equal(ageNodes[0].textContent, '3m');
+  assert.ok(fetchCalls.at(-1).isBackground, 'Automated background polls must mark isBackground=true');
+
+  // 5. Live 1s ticker runs ONLY while activeTurnPresent && !hidden
+  assert.equal(sched.getDebugSnapshot().hasLiveTicker, false);
+  activeTurnPresent = true;
+  sched.syncLiveTicker();
+  assert.equal(sched.getDebugSnapshot().hasLiveTicker, true);
+  await clock.advance(2100);
+  assert.ok(liveTicks >= 2);
+  activeTurnPresent = false;
+  sched.syncLiveTicker();
+  assert.equal(sched.getDebugSnapshot().hasLiveTicker, false);
+
+  // 6. F1 & F3 & F4: In-flight poll + queued forced poll + transient cancel timer -> hide aborts, clears timeout, resolves all waiters & leaves 0 timers!
+  let abortedCount = 0;
+  fetchResponder = ({ signal }) =>
+    new Promise((_, reject) => {
+      signal.addEventListener('abort', () => {
+        abortedCount += 1;
+        reject(new Error('aborted'));
+      });
+    });
+  const pFlight = sched.poll(false, { isBackground: true });
+  const pQueuedForce = sched.poll(true);
+  sched.scheduleTransient('cancel-refresh', () => void sched.poll(true), 450, { forcePollOnHide: true });
+  assert.equal(sched.getDebugSnapshot().hasActiveTimeout, true);
+  assert.equal(sched.getDebugSnapshot().transientCount, 1);
+
+  hidden = true;
+  sched.wakeIfVisible(); // parks for hidden
+  await Promise.all([pFlight, pQueuedForce]);
+  assert.equal(abortedCount, 1);
+  assert.equal(sched.getDebugSnapshot().hasActiveTimeout, false);
+  assert.equal(sched.getDebugSnapshot().transientCount, 0);
+  assert.equal(sched.getDebugSnapshot().needsForcePoll, true);
+  assert.equal(clock.activeTimerCount(), 0, 'Hiding mid-request must leave zero active timers');
+
+  // 7. Request that hangs forever while visible times out at 8000ms and unblocks subsequent polls
+  hidden = false;
+  fetchResponder = ({ signal }) =>
+    new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('timeout abort')));
+    });
+  sched.wakeIfVisible(); // triggers hung wake poll
+  await clock.advance(8000); // 8s timeout fires!
+  assert.equal(sched.getDebugSnapshot().hasInFlight, false);
+
+  // 8. F2: A -> B -> A where stale A1 ignores abort and resolves AFTER A2 must NEVER overwrite A2!
+  fetchResponder = async ({ convId }) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: false, conversationId: convId, marker: 'init-a' }),
+  });
+  currentConv = 'conv-a';
+  await sched.poll(true);
+  let resolveStaleA1;
+  fetchResponder = () =>
+    new Promise((resolve) => {
+      resolveStaleA1 = resolve;
+    });
+  const pA1 = sched.poll(true);
+  currentConv = 'conv-b';
+  fetchResponder = async ({ convId }) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: false, conversationId: convId, marker: 'fresh-b' }),
+  });
+  await sched.poll(true);
+  currentConv = 'conv-a';
+  fetchResponder = async ({ convId }) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: false, conversationId: convId, marker: 'fresh-a2' }),
+  });
+  const pA2 = sched.poll(true);
+  // Now resolve stale A1 (which ignored abort):
+  resolveStaleA1({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: false, conversationId: 'conv-a', marker: 'STALE-A1' }),
+  });
+  await Promise.all([pA1, pA2]);
+  assert.ok(!appliedPayloads.some((p) => p.marker === 'STALE-A1'), 'Stale A1 generation must be dropped');
+  assert.equal(appliedPayloads.at(-1).marker, 'fresh-a2');
+
+  // 8b. P1-1 regression: while ALREADY visible, if focus/resize (`wakeIfVisible()`) detects a conversationId change first, it MUST immediately poll the new conversation and keep polling alive!
+  currentConv = 'conv-visible-switch';
+  fetchResponder = async ({ convId }) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: false, conversationId: convId, marker: 'switched-via-wake' }),
+  });
+  assert.equal(sched.wakeIfVisible(), true, 'Visible conversation switch via wakeIfVisible must trigger refresh');
+  await clock.advance(0);
+  assert.equal(appliedPayloads.at(-1).marker, 'switched-via-wake');
+  assert.equal(sched.getDebugSnapshot().hasPollTimer, true, 'Polling timer must remain active after visible conversation switch');
+
+  // 9. `unchanged: true` carrying newer `uiVersion` triggers reload and stops all timers
+  fetchResponder = async ({ convId }) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ unchanged: true, conversationId: convId, uiVersion: '4.5.0' }),
+  });
+  await sched.poll(false, { isBackground: true });
+  assert.equal(reloaded, true);
+  assert.equal(clock.activeTimerCount(), 0);
 });

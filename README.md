@@ -7,7 +7,7 @@
 **为 Google Antigravity 打造的异构双模型对等思辨、共识共创与交叉终审插件**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.4.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.4.1-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#安装指南)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -60,8 +60,9 @@
 - 顶栏实时展示当前官方账号邮箱、直连配置校验状态与 5 小时 / 7 天窗口额度；
 - **满额 3 分钟切号 / 无缝回退（`exit=10`）**：当目标模型额度耗尽时，自动提示账号与重置时间并开启 3 分钟非阻塞切号等待窗口；超时或无号可切时自动由 **Gemini Carbon / Neon** 无缝接管完成任务。
 
-### 4. 会话生命周期自动同步 + 防卡死自愈看门狗
+### 4. 会话生命周期自动同步 + 闲置零业务唤醒 + 防卡死自愈看门狗
 - **归档与删除自动同步**：在 Antigravity 归档或取消归档会话时自动双向同步；删除会话经连续 3 次本地核实后自动从面板隐藏并在 Codex 端执行安全归档（不覆盖用户手动归档，不物理误删历史文件）。
+- **静默休眠与自适应轮询**：`codex app-server` 与调度脚本平时 `0` 常驻；`council_board` 面板折叠/隐藏时前端无周期轮询与秒表，可见空闲状态每约 4 秒检查一次新轮次（发现实时任务后切换至 1.5 秒高频刷新），后端无有效未决任务时自身不注册任何周期性业务定时器、不发起生命周期 RPC。
 - **防卡死自愈保护**：内置 **180 秒零事件流式看门狗**、**15 秒后台终端实时心跳** 与面板一键 **`终止`** 安全中断解锁。
 
 ---

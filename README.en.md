@@ -7,7 +7,7 @@
 **Heterogeneous Dual-Model Peer Debate, Consensus Co-Design & Adversarial Review Plugin for Google Antigravity**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.4.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.4.1-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -50,8 +50,9 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
    - Drives your local official OpenAI Codex CLI (`codex app-server`) directly over stdio JSON-RPC—no third-party reverse-proxy gateways required, and `~/.codex/auth.json` is never modified.
    - Displays active account email and multi-bucket 5h / 7d official rate limits. On quota exhaustion (`exit=10`), starts a non-blocking 3-minute account-switch timer and seamlessly falls back to **Gemini Carbon / Neon** if unchanged.
 
-4. **Automatic Conversation Archive/Delete Sync & Anti-Stall Watchdog**
+4. **Automatic Conversation Archive/Delete Sync, Quiet Idle Sleep & Anti-Stall Watchdog**
    - Automatically syncs archive/unarchive states and hides deleted Antigravity conversations (after 3 consecutive local confirmations, without overriding manual user archives).
+   - **Quiet Idle Lifecycle**: `codex app-server` and the Python dispatcher run strictly on-demand (`0` idle processes). When the `council_board` pane is closed or hidden, the frontend runs zero poll or live-clock timers; when visible and idle it checks approximately every 4s (switching to 1.5s during live turns), and when no lifecycle verification is pending the backend schedules zero periodic business timers or Language Server RPCs.
    - Built-in **180s zero-event stream watchdog**, **15s live stderr heartbeats**, and verified `SIGTERM` turn interruption.
 
 ---

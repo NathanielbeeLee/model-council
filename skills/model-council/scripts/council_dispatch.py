@@ -3557,7 +3557,7 @@ def _collect_root_group_records(
             if UUID_LIKE_RE.match(sid) and sid not in real_thread_ids:
                 real_thread_ids.append(sid)
             acid = str(r.get("agy_conversation_id") or "").strip()
-            if acid:
+            if acid and str(r.get("mode") or "") != "lifecycle":
                 agy_conv_ids.add(acid)
             if str(r.get("mode") or "") == "lifecycle":
                 latest_lc_action = str(r.get("lifecycle_action") or "")
@@ -3578,8 +3578,12 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
     action = args.action
     source = getattr(args, "source", "manual") or "manual"
+    raw_conv_arg = (getattr(args, "conversation", None) or "").strip()
+    if raw_conv_arg and not is_valid_agy_conversation_id(raw_conv_arg):
+        print(f"[model-council] invalid --conversation identifier: {raw_conv_arg}", file=sys.stderr)
+        return EXIT_USAGE
     expected_conv = resolve_effective_agy_conversation_id(
-        (getattr(args, "conversation", None) or "").strip()
+        raw_conv_arg
         or (os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "") if source == "manual" else "")
     )
     if action == "delete_both" and not args.confirm_delete:
@@ -3592,7 +3596,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     def _check_conv_ownership(root_sid: str, agy_ids: set[str]) -> bool:
         if not expected_conv:
             return True
-        if agy_ids and expected_conv not in agy_ids:
+        if not agy_ids or expected_conv not in agy_ids:
             print(
                 f"[model-council] refused {action}: session {root_sid} belongs to another Antigravity conversation.",
                 file=sys.stderr,
@@ -3748,36 +3752,100 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                                 file=sys.stderr,
                             )
                             return EXIT_LOCK_BUSY
-                for tid in thread_ids:
-                    resp = client.call(rpc_method, {"threadId": tid}, timeout_sec=8.0)
-                    if "error" in resp and not _is_missing_thread_rpc_err(resp["error"]):
-                        rpc_errors.append(
-                            f"{tid}: {redact(json.dumps(resp['error'], ensure_ascii=False))}"
+
+                with history_file_lock(timeout_sec=15.0):
+                    kept_lines, cur_records = _read_history_records_locked()
+                    cur_root, _, cur_agy_ids, cur_matched, _, _ = _collect_root_group_records(cur_records, target_sid)
+                    if not cur_matched:
+                        print(f"[model-council] session not found in history: {target_sid}", file=sys.stderr)
+                        return EXIT_USAGE
+                    if not _check_conv_ownership(cur_root, cur_agy_ids):
+                        return EXIT_USAGE
+                    if not _guard_not_active(cur_root, target_sid):
+                        return EXIT_LOCK_BUSY
+                    if action == "delete_both" and len(cur_agy_ids) != 1 and not args.force_shared:
+                        print(
+                            f"[model-council] refused delete_both: session {cur_root} has ambiguous or shared "
+                            f"conversation ownership (linked_conversations={len(cur_agy_ids)}).",
+                            file=sys.stderr,
                         )
+                        return EXIT_ERROR
 
-        if rpc_errors:
-            print(
-                f"[model-council] {rpc_method} encountered errors: {'; '.join(rpc_errors)}",
-                file=sys.stderr,
-            )
-            return EXIT_ERROR
+                    for tid in thread_ids:
+                        resp = client.call(rpc_method, {"threadId": tid}, timeout_sec=6.0)
+                        if "error" in resp and not _is_missing_thread_rpc_err(resp["error"]):
+                            rpc_errors.append(
+                                f"{tid}: {redact(json.dumps(resp['error'], ensure_ascii=False))}"
+                            )
+                    if rpc_errors:
+                        print(
+                            f"[model-council] {rpc_method} encountered errors: {'; '.join(rpc_errors)}",
+                            file=sys.stderr,
+                        )
+                        return EXIT_ERROR
 
-        with history_file_lock(timeout_sec=15.0):
-            kept_lines, cur_records = _read_history_records_locked()
-            cur_root, _, _, cur_matched, _, _ = _collect_root_group_records(cur_records, target_sid)
-            if action == "delete_both":
-                drop_set = set(cur_matched)
-                remaining = [ln for i, ln in enumerate(kept_lines) if i not in drop_set]
-                payload = ("\n".join(remaining) + ("\n" if remaining else "")).encode("utf-8")
-                _atomic_write_bytes(HISTORY_FILE, payload, prefix=".history-")
-            else:
-                lc_state = (
-                    "archived"
-                    if action == "archive"
-                    else ("hidden" if action == "hide" else "unarchived")
-                )
-                _append_history_record_locked(
-                    {
+                    if action == "delete_both":
+                        drop_set = set(cur_matched)
+                        remaining = [ln for i, ln in enumerate(kept_lines) if i not in drop_set]
+                        payload = ("\n".join(remaining) + ("\n" if remaining else "")).encode("utf-8")
+                        _atomic_write_bytes(HISTORY_FILE, payload, prefix=".history-")
+                    else:
+                        lc_state = (
+                            "archived"
+                            if action == "archive"
+                            else ("hidden" if action == "hide" else "unarchived")
+                        )
+                        lc_conv = next(iter(cur_agy_ids)) if len(cur_agy_ids) == 1 else ""
+                        lc_rec: dict[str, Any] = {
+                            "dispatch_id": f"lifecycle-{uuid.uuid4().hex[:8]}",
+                            "mode": "lifecycle",
+                            "lifecycle_action": lc_state,
+                            "lifecycle_source": source,
+                            "status": "ok",
+                            "session_id": cur_root,
+                            "root_session_id": cur_root,
+                            "title": "",
+                            "prompt": "",
+                            "response": "",
+                            "error": "",
+                        }
+                        if lc_conv:
+                            lc_rec["agy_conversation_id"] = lc_conv
+                        _append_history_record_locked(
+                            lc_rec,
+                            preloaded_lines=kept_lines,
+                        )
+        else:
+            with history_file_lock(timeout_sec=15.0):
+                kept_lines, cur_records = _read_history_records_locked()
+                cur_root, _, cur_agy_ids, cur_matched, _, _ = _collect_root_group_records(cur_records, target_sid)
+                if not cur_matched:
+                    print(f"[model-council] session not found in history: {target_sid}", file=sys.stderr)
+                    return EXIT_USAGE
+                if not _check_conv_ownership(cur_root, cur_agy_ids):
+                    return EXIT_USAGE
+                if not _guard_not_active(cur_root, target_sid):
+                    return EXIT_LOCK_BUSY
+                if action == "delete_both" and len(cur_agy_ids) != 1 and not args.force_shared:
+                    print(
+                        f"[model-council] refused delete_both: session {cur_root} has ambiguous or shared "
+                        f"conversation ownership (linked_conversations={len(cur_agy_ids)}).",
+                        file=sys.stderr,
+                    )
+                    return EXIT_ERROR
+                if action == "delete_both":
+                    drop_set = set(cur_matched)
+                    remaining = [ln for i, ln in enumerate(kept_lines) if i not in drop_set]
+                    payload = ("\n".join(remaining) + ("\n" if remaining else "")).encode("utf-8")
+                    _atomic_write_bytes(HISTORY_FILE, payload, prefix=".history-")
+                else:
+                    lc_state = (
+                        "archived"
+                        if action == "archive"
+                        else ("hidden" if action == "hide" else "unarchived")
+                    )
+                    lc_conv = next(iter(cur_agy_ids)) if len(cur_agy_ids) == 1 else ""
+                    lc_rec = {
                         "dispatch_id": f"lifecycle-{uuid.uuid4().hex[:8]}",
                         "mode": "lifecycle",
                         "lifecycle_action": lc_state,
@@ -3789,9 +3857,13 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                         "prompt": "",
                         "response": "",
                         "error": "",
-                    },
-                    preloaded_lines=kept_lines,
-                )
+                    }
+                    if lc_conv:
+                        lc_rec["agy_conversation_id"] = lc_conv
+                    _append_history_record_locked(
+                        lc_rec,
+                        preloaded_lines=kept_lines,
+                    )
 
     print(
         f"[model-council] mode=cleanup action={action} source={source} status=ok "
