@@ -1,15 +1,15 @@
 {
   "name": "model-council",
   "displayName": "ModelCouncil · 模型议会",
-  "version": "4.2.0",
-  "description": "Gemini (Carbon / Neon) ⇄ OpenAI Codex (GPT-6.3 Astra / Sol / Terra / Luna) 异构双模型议会共创插件：极简阅读风「模型议会」双栏看板、多轮双向举证互辩、多档省额度路由策略、会话归档/删除自动同步及满额 3 分钟切号/无缝回退。",
+  "version": "4.3.0",
+  "description": "Antigravity 主模型 (Gemini / Claude) ⇄ OpenAI Codex (GPT-6.3 Astra / Sol / Terra / Luna) 异构双模型议会共创插件：会话级 /model-council 按需开启 + 开启后按复杂度智能分流、双席位对话看板、多档省额度路由、会话归档自动同步及满额 3 分钟切号回退。",
   "author": "NathanielbeeLee",
   "homepage": "https://github.com/NathanielbeeLee/model-council",
   "repository": "https://github.com/NathanielbeeLee/model-council",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "调研并设计这个功能架构，召集模型议会与 GPT 交叉印证边界风险并裁剪过度设计",
-    "打开模型议会面板，查看当前双模型讨论结论、官方账号连接状态与剩余额度",
-    "对当前工作区改动发起一次独立线程的模型议会代码终审"
+    "/model-council 调研并设计这个功能架构，与 GPT 交叉印证边界风险并裁剪过度设计",
+    "/model-council 对当前工作区改动发起一次独立线程的模型议会代码终审",
+    "打开模型议会面板，查看历史讨论结论、官方账号连接状态与剩余额度"
   ]
 }

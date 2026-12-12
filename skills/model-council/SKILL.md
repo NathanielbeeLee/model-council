@@ -1,18 +1,24 @@
 ---
 name: model-council
 description: >-
-  ModelCouncil (模型议会): Orchestrate official direct local OpenAI Codex (`codex app-server`:
-  `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, and any available models on
-  the user's account) alongside the active Antigravity model (Gemini Carbon / Neon, Claude, and
-  others), combining the main model's user alignment & simplicity with GPT's rigorous defensive
-  mechanisms through `/swarm`-style multi-round peer debate, minimalist editorial council board,
-  quota-saving model strategies, automatic archive/delete sync, and 3-minute account-switch or
-  main-model fallback.
+  OPT-IN ONLY (OFF by default in every new conversation). Coordinate official local OpenAI Codex
+  (`codex app-server`: `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, etc.) with
+  the active Antigravity main model ONLY when the user explicitly invokes `/model-council`,
+  explicitly requests GPT/Codex/模型议会 collaboration, or has already enabled ModelCouncil earlier
+  in this same conversation and the current task qualifies by risk/complexity. Never activate from
+  task complexity alone, quoted examples, plugin usage questions, OpenAI SDK coding, or subagents.
 ---
 
-# ModelCouncil · 模型议会 (v4.0 · Open-Source Peer Co-Design Edition)
+# ModelCouncil · 模型议会 (v4.3 · Session-Scoped Opt-In Peer Co-Design Edition)
 
-Use this skill whenever the user starts a non-trivial task—whichever model currently drives Antigravity (**Gemini Carbon / Neon**, **Claude**, or others; called the **main model** below)—not merely to outsource tasks to GPT, but to **co-design, cross-examine, co-implement, and verify** through active back-and-forth peer dialogue over the official local `codex app-server`.
+## 0. Mandatory Session-Scoped Activation Gate
+
+This skill is **session-scoped and OPT-IN ONLY** (governed by `rules/AGENTS.md`):
+
+- **Default OFF**: Every new conversation starts with ModelCouncil **OFF**. Reading this file or facing a complex task **never** activates ModelCouncil on its own.
+- **How a Conversation Enables It (`Session = ON`)**: Once the user invokes `/model-council` (at conversation start or mid-conversation) or explicitly asks to discuss/review/collaborate with GPT, Codex, or 模型议会, ModelCouncil becomes **ON** for the rest of that conversation (until the user disables it).
+- **Smart Complexity Routing While `ON`**: On the explicit invocation turn, dispatch GPT for the user's actionable task (or if bare `/model-council` with no task yet, briefly confirm readiness without dispatching). On subsequent turns in that enabled conversation, automatically convene GPT for substantive research, architecture/feature/UI design, cross-module or high-risk coding, and pre-delivery review—while handling simple Q&A, command lookups, and low-risk `<20`-line deterministic edits directly without calling GPT.
+- **Top-Level Agent Only**: Subagents (`invoke_subagent`, including `TypeName="self"`) and workflow workers must **never** dispatch ModelCouncil; all mandatory steps below apply **only** to authorized top-level turns.
 
 ## Entrypoints & Built-In Council Board
 
@@ -79,11 +85,12 @@ Always use the **latest returned `session_id`** when calling `resume` or `conclu
 Never modify `~/.codex/auth.json` or account-switcher storage yourself. When `council_dispatch.py` exits with **`10`** (`status=quota_exhausted`):
 
 1. **Start Non-Blocking 3-Minute Timer** (never use `ask_question`, which blocks indefinitely):
-   - Call `schedule(DurationSeconds=180, TimerCondition="any", Prompt="ModelCouncil 3-minute account-switch wait finished. Inspect workspace state (git status --short + git diff in Git repos, or target files in non-Git dirs), then run council_dispatch.py quota --refresh --prev-account <ACCOUNT_FP> -m <RESOLVED_MODEL>: continue with GPT if switched to an account with quota, otherwise finish seamlessly with current Carbon/Neon model.")`.
+   - Call `schedule(DurationSeconds=180, TimerCondition="any", Prompt="ModelCouncil 3-minute account-switch wait finished. First re-verify ModelCouncil Session is still ON and this pending task was not skipped (SKIP) by the user; if disabled or skipped, continue with the main model only without calling council_dispatch.py. Otherwise inspect workspace state (git status --short + git diff in Git repos, or target files in non-Git dirs), then run council_dispatch.py quota --refresh --prev-account <ACCOUNT_FP> -m <RESOLVED_MODEL>: continue with GPT if switched to an account with quota, otherwise finish seamlessly with the current main model.")`.
    - Tell the user clearly which GPT account (`<account_label>`, e.g. `dev@example.com`) hit its quota limit and `<next_reset_local>` (3 minutes to switch local Codex account via e.g. `Cockpit Tools` native mode or `codex login`, or reply `继续` to skip waiting; auto-continues with Carbon/Neon on timeout) and **end the turn**.
 2. **On Wakeup**:
-   - Inspect workspace state (`git status --short`, `git diff`, and `git diff --cached` in Git repos; modified target files and `scratch/council-handoff.md` in non-Git workspaces).
-   - Run `council_dispatch.py quota --refresh --prev-account <ACCOUNT_FP> -m <RESOLVED_MODEL>`: resume GPT if `can_continue_gpt: true`, otherwise finish seamlessly with **Carbon / Neon**.
+   - **First re-verify** `Session` is still `ON` and the user did not ask to skip GPT for this task during the wait; if disabled or skipped, finish directly with the current main model without calling `council_dispatch.py`.
+   - Otherwise inspect workspace state (`git status --short`, `git diff`, and `git diff --cached` in Git repos; modified target files and `scratch/council-handoff.md` in non-Git workspaces).
+   - Run `council_dispatch.py quota --refresh --prev-account <ACCOUNT_FP> -m <RESOLVED_MODEL>`: resume GPT if `can_continue_gpt: true`, otherwise finish seamlessly with the current main model.
 
 ---
 

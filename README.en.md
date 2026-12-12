@@ -7,7 +7,7 @@
 **Heterogeneous Dual-Model Peer Debate, Consensus Co-Design & Adversarial Review Plugin for Google Antigravity**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.2.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.3.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -31,6 +31,10 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
 ---
 
 ## Key Features
+
+0. **Session-Scoped Opt-In + Smart Complexity Routing (Zero Unsolicited Calls)**
+   - **OFF by Default in Every New Conversation**: Never calls GPT or consumes quota unless you opt in within that conversation.
+   - **Enable Once, Auto-Route Thereafter**: Type `/model-council` (at the start or mid-conversation) or ask to discuss/review with GPT to enable ModelCouncil for that conversation. Subsequent turns automatically convene GPT for substantive design, research, high-risk/cross-module coding, and pre-delivery review while answering simple Q&A and trivial edits directly. Say *"skip GPT this turn"* to bypass once, or *"disable ModelCouncil"* to turn it off for the rest of the session.
 
 1. **Dual-Surface Council Board (`模型议会`)**
    - Persistent **Left-List + Right-Detail split layout** (`>= 440px`), distinct main-model indigo proposal surfaces vs. crisp GPT response cards, semantic consensus decision cards, and a **constant-height 38px speaker-aware sticky round bar** with top/bottom jump controls.
@@ -69,7 +73,7 @@ git clone https://github.com/NathanielbeeLee/model-council.git "$HOME/.gemini/co
 git clone https://github.com/NathanielbeeLee/model-council.git "$HOME\.gemini\config\plugins\model-council"
 ```
 
-Confirm **ModelCouncil · 模型议会** is enabled in Antigravity's **Customizations / Plugins** page. To update later:
+Confirm **ModelCouncil · 模型议会** is enabled in Antigravity's **Customizations / Plugins** page. Each new conversation starts with ModelCouncil off by default—enter `/model-council` (or explicitly ask to discuss with GPT) whenever you want to enable peer collaboration for that conversation. To update later:
 
 ```bash
 git -C "$HOME/.gemini/config/plugins/model-council" pull --ff-only

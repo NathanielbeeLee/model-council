@@ -384,7 +384,7 @@
   }
   syncHostTheme();
 
-  const UI_VERSION = '4.2.0';
+  const UI_VERSION = '4.3.0';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -1404,7 +1404,9 @@
 
     if (!session) {
       els.detailHistory.innerHTML =
-        '<div class="empty-state"><p class="empty-title">暂无选中的议题</p><p class="empty-sub">从左侧选择一条讨论，即可查看核心结论与双方推演过程。</p></div>';
+        state.sessions.length === 0
+          ? '<div class="empty-state"><p class="empty-title">暂无议会讨论</p><p class="empty-sub">在对话中输入 /model-council（或提到“与 GPT 讨论”）即可开启当前会话的智能协同，开启后复杂任务将自动召集双模型互辩。</p></div>'
+          : '<div class="empty-state"><p class="empty-title">暂无选中的议题</p><p class="empty-sub">从左侧选择一条讨论，或清空筛选条件查看历史记录。</p></div>';
       return;
     }
 

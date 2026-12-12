@@ -2,6 +2,13 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.3.0] - 2026-12-12
+
+### Changed
+- **Session-scoped `/model-council` opt-in + smart complexity routing**: every new conversation now starts with ModelCouncil **OFF by default** (zero unsolicited GPT dispatches or quota usage). Invoking `/model-council` at conversation start or mid-conversation (or explicitly requesting GPT/Codex/模型议会 collaboration) activates ModelCouncil for the remainder of that conversation—subsequent turns automatically convene GPT for substantive design, research, high-risk/cross-module coding, and delivery review while handling simple Q&A and trivial low-risk edits directly.
+- **Skill catalog & subagent activation guards**: updated `SKILL.md` frontmatter `description` (`OPT-IN ONLY`) and `rules/AGENTS.md` to prevent unactivated skill auto-matching, restrict orchestration strictly to the top-level conversation agent (excluding `self` subagents), handle bare `/model-council` readiness confirmation, support single-turn skip and session disable, and re-verify authorization on background timer wakeups.
+- **Board onboarding guidance**: updated static and runtime empty-state hints in `council_board` to explain `/model-council` session activation clearly.
+
 ## [4.2.0] - 2026-12-12
 
 ### Changed
