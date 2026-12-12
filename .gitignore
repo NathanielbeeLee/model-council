@@ -1,0 +1,29 @@
+# Local runtime session archive, quota cache, user settings & OS locks (never commit user transcripts!)
+.data/
+*.lock
+*.tmp
+
+# Local secrets and private configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+auth.json
+credentials.json
+
+# Python, Node & IDE caches
+__pycache__/
+*.py[cod]
+node_modules/
+.venv/
+venv/
+.idea/
+.vscode/
+
+# OS metadata
+.DS_Store
+Thumbs.db
+*.log

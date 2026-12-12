@@ -1,0 +1,92 @@
+<div align="center">
+
+<img src="./assets/logo.svg" width="76" height="76" alt="ModelCouncil Logo" />
+
+# ModelCouncil
+
+**Heterogeneous Dual-Model Peer Debate, Consensus Co-Design & Adversarial Review Plugin for Google Antigravity**
+
+[![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-4.0.0-4f46e5.svg)](./CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#installation)
+[![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
+
+[简体中文](./README.md) · **English**
+
+</div>
+
+---
+
+![ModelCouncil Light & Dark Preview](./assets/preview.png)
+
+## Why ModelCouncil?
+
+Every frontier model family has distinct cognitive strengths and blind spots:
+
+- **Gemini (`Carbon` / `Neon`)** excels at user-intent alignment, product & UI intuition, and architectural simplicity, while occasionally under-guarding rare cross-file or concurrency edge cases.
+- **GPT Codex (`gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6.1-terra` / `gpt-6-luna`)** excels at formal state-machine verification and defensive boundary hunting, while occasionally over-engineering redundant abstractions.
+
+Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `/swarm`-inspired **peer council with mutual burden of proof** directly inside Google Antigravity: GPT must prove a concrete failure trigger before adding complexity, and Gemini must prove its leaner design covers that risk before trimming it.
+
+---
+
+## Key Features
+
+1. **Minimalist Editorial Side-Pane Board (`模型议会`)**
+   - Persistent **Left-List + Right-Detail split layout** (`>= 440px`), clean two-line sidebar rhythm, borderless document-style dialogue stream, `1.5px` inline SVG icons, hover-reveal copy buttons, and scroll-reveal quick-jump dots/arrows.
+   - **Transparent Dual-Model Telemetry**: Shows exact models and reasoning efforts on both sides of every round (e.g., `Gemini 4 Carbon · high ⇄ gpt-6.3-astra · high`).
+   - **Smart Expandable Pulse Track**: Auto-expands live bidirectional communication pulse & 1-click `Cancel` button during active turns; collapses cleanly to a 1-line summary once settled.
+
+2. **Adaptive Model Catalog & Quota-Saving Routing Strategies**
+   - Dynamically queries your account's `model/list` catalog (automatically cascading across available models if `gpt-6.3-astra` is absent on Plus/single-account plans).
+   - Built-in Settings popover (`auto` flagship / `balanced` flagship-for-debate + secondary-model-for-coding / `fixed` chosen model).
+
+3. **Native Official `codex app-server` Connection & 3-Minute Fallback**
+   - Drives your local official OpenAI Codex CLI (`codex app-server`) directly over stdio JSON-RPC—no third-party reverse-proxy gateways required, and `~/.codex/auth.json` is never modified.
+   - Displays active account email and multi-bucket 5h / 7d official rate limits. On quota exhaustion (`exit=10`), starts a non-blocking 3-minute account-switch timer and seamlessly falls back to **Gemini Carbon / Neon** if unchanged.
+
+4. **Automatic Conversation Archive/Delete Sync & Anti-Stall Watchdog**
+   - Automatically syncs archive/unarchive states and hides deleted Antigravity conversations (after 3 consecutive local confirmations, without overriding manual user archives).
+   - Built-in **180s zero-event stream watchdog**, **15s live stderr heartbeats**, and verified `SIGTERM` turn interruption.
+
+---
+
+## Installation
+
+### Prerequisites
+- **Google Antigravity** IDE
+- **Node.js >= 18**
+- **Python >= 3.10** (100% Python standard library, **zero `pip` dependencies**, cross-platform on macOS / Linux / Windows)
+- **Official OpenAI Codex CLI (`@openai/codex`)** or **ChatGPT / Codex Desktop** (authenticated once via `codex login`)
+
+### Clone & Enable
+
+```bash
+# macOS / Linux
+git clone https://github.com/NathanielbeeLee/model-council.git "$HOME/.gemini/config/plugins/model-council"
+
+# Windows (PowerShell)
+git clone https://github.com/NathanielbeeLee/model-council.git "$HOME\.gemini\config\plugins\model-council"
+```
+
+Confirm **ModelCouncil · 模型议会** is enabled in Antigravity's **Customizations / Plugins** page. To update later:
+
+```bash
+git -C "$HOME/.gemini/config/plugins/model-council" pull --ff-only
+```
+
+---
+
+## Verification & Tests
+
+```bash
+COUNCIL_DIR="$HOME/.gemini/config/plugins/model-council"
+
+python3 "$COUNCIL_DIR/skills/model-council/scripts/council_dispatch.py" doctor
+python3 "$COUNCIL_DIR/skills/model-council/scripts/test_council_regression.py" -v
+node --test "$COUNCIL_DIR/sidecars/council_board/test_board.mjs"
+```
+
+## License
+
+Released under the [MIT License](./LICENSE).

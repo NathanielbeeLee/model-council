@@ -1,0 +1,155 @@
+<div align="center">
+
+<img src="./assets/logo.svg" width="76" height="76" alt="ModelCouncil Logo" />
+
+# ModelCouncil · 模型议会
+
+**为 Google Antigravity 打造的异构双模型对等思辨、共识共创与交叉终审插件**
+
+[![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-4.0.0-4f46e5.svg)](./CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#安装指南)
+[![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
+
+**简体中文** · [English](./README.en.md)
+
+</div>
+
+---
+
+![ModelCouncil Light & Dark Preview](./assets/preview.png)
+
+## 为什么做 ModelCouncil（模型议会）？
+
+单一模型再强，也有天然的认知惯性：
+
+- **Gemini (`Carbon` / `Neon`)** 擅长读懂用户真实意图、交互与审美直觉、全局化繁为简，但在极端并发或跨文件隐式契约上偶尔偏乐观；
+- **GPT Codex (`gpt-6.3-astra` / `gpt-6.2-sol` / `gpt-6.1-terra` / `gpt-6-luna`)** 擅长严苛形式化状态机推演、抓并发/幂等/异常回滚盲区，但容易防御过度、叠床架屋。
+
+**ModelCouncil** 不是把任务单向甩给另一个模型，而是在 Antigravity 内部建立**类 `/swarm` 的双向举证议会机制**——任何一方主张新增防护机制，必须指明具体触发条件与失败后果；任何一方主张裁剪复杂度，必须证明轻量方案已覆盖该风险，最终沉淀为清晰可读的共识结论。
+
+---
+
+## 核心特性
+
+### 1. 极简杂志阅读风「模型议会」内置双栏看板
+- **常驻左右双栏（`>= 440px` 不跳页）**：左侧两行极简议题列表，右侧纯净阅读画布（支持一键临时收起左栏）；在 `450px` 紧凑边栏下首屏即可同时读到**议题、核心共识结论与第一轮对话正文**。
+- **双端真实模型与推理强度透明呈现**：自动识别并展示每一轮双方真实使用的模型与推理强度（如 `Gemini 4 Carbon · high ⇄ gpt-6.3-astra · high` 或 `gpt-6.2-sol · medium`）。
+- **智能伸缩沟通流**：**进行中**自动展开双向细线脉冲拓扑与一键 `终止` 按钮；**已结束**自动收敛为清爽单行摘要，点击随时展开轮次轨迹与跳转锚点。
+- **零占宽悬浮定位条**：右侧内置滚动/悬停渐显的置顶 `↑`、置底 `↓` 箭头与多轮圆点快捷定位。
+
+### 2. 自适应模型目录与三档省额度路由策略
+自动探测当前登录账号的 `model/list` 可用模型目录。即使账号没有 `gpt-6.3-astra`，也会自动顺延可用模型（`Astra → Sol → Terra → Luna → 账号默认模型`）。面板右上角内置策略设置（持久化至本地 `.data/settings.json`）：
+
+| 选模策略 | 方案调研 / 多轮互辩 / 独立终审 | 编码协同 (`run` / 写模式 `resume`) | 适用人群 |
+| :--- | :--- | :--- | :--- |
+| **`auto`（自动旗舰 · 默认）** | 当前账号最高可用旗舰模型（`high`） | 当前账号最高可用旗舰模型（`high`） | 多账号或旗舰额度充裕用户 |
+| **`balanced`（省流均衡）** | 当前账号最高可用旗舰模型（`high`） | 自动降档至次级省流模型如 `gpt-6.2-sol`（`medium`） | 单账号或希望把好钢用在设计/终审刀刃上的用户 |
+| **`fixed`（指定固定模型）** | 全程锁定用户指定模型 | 全程锁定用户指定模型 | 明确指定特定模型全程省额度的用户 |
+
+> 也可直接在对话中口头指定（如：“这次用 `6.2-sol` 写省点额度”）。
+
+### 3. 基于官方 `codex app-server` 原生连接与多桶额度感知
+- 直接通过本机官方 Codex CLI 启动 `codex app-server` 标准 JSON-RPC 进程通信，无需部署任何第三方反向代理网关，也不会修改你的 `~/.codex/auth.json`；
+- 顶栏实时展示当前官方账号邮箱、直连配置校验状态与 5 小时 / 7 天窗口额度；
+- **满额 3 分钟切号 / 无缝回退（`exit=10`）**：当目标模型额度耗尽时，自动提示账号与重置时间并开启 3 分钟非阻塞切号等待窗口；超时或无号可切时自动由 **Gemini Carbon / Neon** 无缝接管完成任务。
+
+### 4. 会话生命周期自动同步 + 防卡死自愈看门狗
+- **归档与删除自动同步**：在 Antigravity 归档或取消归档会话时自动双向同步；删除会话经连续 3 次本地核实后自动从面板隐藏并在 Codex 端执行安全归档（不覆盖用户手动归档，不物理误删历史文件）。
+- **防卡死自愈保护**：内置 **180 秒零事件流式看门狗**、**15 秒后台终端实时心跳** 与面板一键 **`终止`** 安全中断解锁。
+
+---
+
+## 议会协同工作流
+
+```mermaid
+flowchart LR
+  A["1. 立论对撞<br/>discuss / plan-audit"] --> B["2. 交锋反刍 (1~3轮)<br/>resume · 双向举证"]
+  B --> C["3. 共识落槌<br/>conclude · 0 Token 上板"]
+  C --> D["4. 编码协同 & 执行磋商<br/>run / Neon 并行"]
+  D --> E["5. 独立新线程终审<br/>review · 交付把关"]
+```
+
+---
+
+## 安装指南
+
+### 环境要求
+1. **Google Antigravity** IDE
+2. **Node.js >= 18**（驱动内置 `council_board` Sidecar 面板）
+3. **Python >= 3.10**（仅使用 Python 标准库，**零 `pip` 第三方依赖**，原生支持 macOS / Linux / Windows）
+4. **官方 OpenAI Codex CLI (`@openai/codex`)** 或内置 Codex CLI 的 **ChatGPT / Codex Desktop**（终端先完成一次官方 `codex login`）
+
+### 一键克隆安装
+
+将仓库直接克隆到 Antigravity 全局插件目录（或单个项目的 `.gemini/plugins/model-council`）：
+
+```bash
+# macOS / Linux
+git clone https://github.com/NathanielbeeLee/model-council.git "$HOME/.gemini/config/plugins/model-council"
+
+# Windows (PowerShell)
+git clone https://github.com/NathanielbeeLee/model-council.git "$HOME\.gemini\config\plugins\model-council"
+```
+
+克隆完成后，在 Antigravity 的 **Customizations / Plugins** 页面确认 **ModelCouncil · 模型议会** 处于启用状态即可直接使用（支持在对话中输入 `/model-council` 显式召唤，或在复杂设计/编码任务中自动协同）。
+
+### 升级到最新版本
+
+```bash
+git -C "$HOME/.gemini/config/plugins/model-council" pull --ff-only
+```
+
+---
+
+## 隐私与数据安全说明
+
+- **本地私有存储**：所有协同历史记录（`history.jsonl`）、额度缓存（`quota-cache.json`）与个人策略（`settings.json`）均仅保存在你本机的 `.data/` 目录下（权限 `0700`/`0600`，且已在 `.gitignore` 中严格排除，绝不随 Git 提交）。
+- **出站内容范围与自动脱敏**：发往本机官方 `codex app-server` 的讨论提示词与显式通过 `--context-file` 附加的参考文档会经过自动凭证脱敏（剥离常见 API Key、Bearer/CSRF Token、私钥块与连接串密码），并默认拦截 `.env*`、`.ssh`、`.aws`、`.kube`、`.codex`、`.git`、`.data` 等敏感目录。
+
+---
+
+## 目录结构与回归测试
+
+```text
+model-council/
+├── plugin.json                                 # Antigravity 插件清单
+├── rules/AGENTS.md                             # 双模型对等议会协同规则
+├── assets/                                     # 插件图标与脱敏预览图
+├── skills/model-council/
+│   ├── SKILL.md                                # 议会流程、省流路由与切号回退规范
+│   ├── references/prompt-templates.md          # 多阶段双向举证标准提示词模板
+│   └── scripts/
+│       ├── council_dispatch.py                 # 跨平台官方 App-Server 调度与看门狗内核
+│       └── test_council_regression.py          # Python 调度、双锁、看门狗与跨平台单测
+└── sidecars/council_board/
+    ├── sidecar.json                            # 右侧辅助面板「模型议会」声明
+    ├── main.mjs                                # 面板 API、设置持久化与生命周期自动同步
+    ├── index.html / styles.css / app.js        # 极简杂志阅读风前端
+    └── test_board.mjs                          # Node 面板状态与同步策略回归测试
+```
+
+本地运行全套自检与回归测试：
+
+```bash
+COUNCIL_DIR="$HOME/.gemini/config/plugins/model-council"
+
+# 1. 检查本机 Codex 连接状态、当前账号额度与可用模型目录
+python3 "$COUNCIL_DIR/skills/model-council/scripts/council_dispatch.py" doctor
+
+# 2. 运行 Python 核心回归测试套件
+python3 "$COUNCIL_DIR/skills/model-council/scripts/test_council_regression.py" -v
+
+# 3. 运行 Sidecar 面板回归测试套件
+node --test "$COUNCIL_DIR/sidecars/council_board/test_board.mjs"
+```
+
+---
+
+## 致谢
+
+动态沟通流与多轮时间轴交互在设计上汲取了 Antigravity `/swarm` 以及开源社区 `Maurdekye/claude-orgtree`、`Joakimpalm-Zen/xyntetik-dojo`、`Piebald-AI/splitrail` 与 `karpathy/llm-council` 的灵感。
+
+## License
+
+基于 [MIT License](./LICENSE) 开源。

@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">
+  <title>模型议会 · ModelCouncil</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell" id="shell">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand-group">
+          <button type="button" class="icon-trigger" id="btn-sidebar-toggle" title="收起或展开会话列表" aria-label="收起或展开会话列表">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          </button>
+          <h1 class="brand-title">模型议会</h1>
+        </div>
+
+        <div class="topbar-tools">
+          <button type="button" class="acct-trigger" id="acct-toggle" aria-expanded="false" title="查看官方直连状态与账号额度">
+            <span class="conn-dot" id="status-dot"></span>
+            <span class="acct-name" id="acct-short">读取账号…</span>
+            <span class="micro-meter" id="mini-meter">
+              <span class="micro-bar"><i id="mini-fill"></i></span>
+              <span class="micro-pct" id="mini-pct">--%</span>
+            </span>
+          </button>
+
+          <button type="button" class="icon-trigger" id="btn-search-toggle" aria-expanded="false" title="搜索议题、模型或结论" aria-label="搜索">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+          </button>
+
+          <button type="button" class="icon-trigger" id="btn-settings-toggle" aria-expanded="false" title="配置模型路由省流策略与自动同步" aria-label="模型策略设置">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><circle cx="9" cy="6" r="2.2" class="ico-fill"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2" class="ico-fill"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="10" cy="18" r="2.2" class="ico-fill"/></svg>
+            <span class="strategy-dot hidden" id="strategy-dot"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="search-drawer hidden" id="search-drawer">
+        <div class="search-inner">
+          <svg class="ico search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg>
+          <input id="search-input" class="search-input" type="search" placeholder="搜索议题、模型或结论…" autocomplete="off">
+        </div>
+      </div>
+
+      <div class="popover-panel hidden" id="quota-drawer">
+        <div class="pop-head">
+          <div class="pop-ident">
+            <div class="pop-title-line">
+              <span class="pop-email" id="acct-full">尚未读取账号</span>
+              <span class="direct-tag" id="direct-badge">检测中</span>
+            </div>
+            <div class="pop-sub" id="reset-label"></div>
+          </div>
+          <button id="btn-refresh" class="btn-quiet" type="button">刷新</button>
+        </div>
+        <div class="quota-bars">
+          <div class="qbar-item">
+            <div class="qbar-label"><span id="q5-title">5h 窗口</span><span id="q5-val" class="num">--%</span></div>
+            <div class="qbar-track"><div id="q5-fill" class="qbar-fill" style="width:0%"></div></div>
+          </div>
+          <div class="qbar-item">
+            <div class="qbar-label"><span id="q7-title">7d 周窗口</span><span id="q7-val" class="num">--%</span></div>
+            <div class="qbar-track"><div id="q7-fill" class="qbar-fill" style="width:0%"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="popover-panel hidden" id="settings-drawer">
+        <div class="pop-head">
+          <span class="pop-heading">模型策略与生命周期同步</span>
+          <span class="save-hint" id="settings-save-status">自动保存</span>
+        </div>
+        <div class="sd-grid">
+          <label class="sd-field">
+            <span class="sd-label">GPT 选模策略</span>
+            <select id="sel-strategy" class="sd-select">
+              <option value="auto">自动旗舰（无 6.3 自动顺延）</option>
+              <option value="balanced">省流均衡（研讨旗舰 · 编码降档）</option>
+              <option value="fixed">指定固定模型（全程省额度）</option>
+            </select>
+          </label>
+          <label class="sd-field hidden" id="field-target-model">
+            <span class="sd-label" id="lbl-target-model">指定 GPT 模型</span>
+            <select id="sel-target-model" class="sd-select"></select>
+          </label>
+          <label class="sd-field">
+            <span class="sd-label">默认推理强度</span>
+            <select id="sel-default-effort" class="sd-select">
+              <option value="auto">按场景自动（推荐）</option>
+              <option value="low">low（轻快省流）</option>
+              <option value="medium">medium（均衡）</option>
+              <option value="high">high（深度推理）</option>
+              <option value="xhigh">xhigh（极限推演）</option>
+            </select>
+          </label>
+        </div>
+        <label class="sd-check-row">
+          <input type="checkbox" id="chk-auto-sync" checked>
+          <span>自动同步 Antigravity 会话归档与删除（删除自动隐藏并安全归档 Codex 线程）</span>
+        </label>
+      </div>
+
+      <div class="active-strip hidden" id="active-banner" role="status" aria-live="polite"></div>
+    </header>
+
+    <main class="workspace" id="workspace">
+      <aside class="sidebar" id="sidebar" aria-label="议题列表">
+        <nav class="filter-bar" id="mode-tabs" role="tablist">
+          <button class="filter-tab active" data-mode="all" type="button">全部 <span id="cnt-all" class="filter-cnt">0</span></button>
+          <button class="filter-tab" data-mode="discuss" type="button">研讨</button>
+          <button class="filter-tab" data-mode="run" type="button">编码</button>
+          <button class="filter-tab" data-mode="review" type="button">终审</button>
+          <button class="filter-tab hidden" data-mode="archived" id="tab-archived" type="button">归档 <span id="cnt-arch" class="filter-cnt">0</span></button>
+        </nav>
+        <div class="session-list" id="session-list"></div>
+      </aside>
+
+      <section class="detail-pane" id="detail-pane" aria-label="议会详情">
+        <div class="detail-nav-bar" id="detail-nav-bar">
+          <button type="button" class="btn-quiet" id="btn-back">← 返回列表</button>
+        </div>
+
+        <div class="detail-canvas" id="detail-main">
+          <div id="action-confirm-slot"></div>
+          <div id="detail-history">
+            <div class="empty-state" id="empty-detail">
+              <p class="empty-title">暂无议会讨论</p>
+              <p class="empty-sub">当 Gemini 与 GPT 开始方案互辩、编码协同或独立终审时，核心共识与讨论过程会呈现在这里。</p>
+            </div>
+          </div>
+        </div>
+
+        <aside class="quick-nav-rail hidden" id="quick-nav-rail" aria-label="快捷定位">
+          <button type="button" class="qnav-arrow" id="qnav-top" title="回到顶部" aria-label="回到顶部">
+            <svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+          <div class="qnav-dots" id="qnav-dots"></div>
+          <button type="button" class="qnav-arrow" id="qnav-bottom" title="直达底部" aria-label="直达底部">
+            <svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+        </aside>
+      </section>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
