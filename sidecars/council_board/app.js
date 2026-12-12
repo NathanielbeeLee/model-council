@@ -384,13 +384,51 @@
   }
   syncHostTheme();
 
-  const UI_VERSION = '4.3.0';
+  const UI_VERSION = '4.4.0';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
       : fetch.bind(window);
 
+  let hasHostPushedConversationId = false;
+  let hostPushedConversationId = '';
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
+    if (event.data.type === 'conversation-change' && 'conversationId' in (event.data.payload || {})) {
+      const rawCid = event.data.payload.conversationId;
+      const nextCid = typeof rawCid === 'string' ? rawCid.trim() : '';
+      if (!hasHostPushedConversationId || nextCid !== hostPushedConversationId) {
+        hasHostPushedConversationId = true;
+        hostPushedConversationId = nextCid;
+        pollState(true);
+      }
+    }
+  });
+
+  function currentConversationId() {
+    if (hasHostPushedConversationId) return hostPushedConversationId;
+    const injected =
+      typeof window.__ANTIGRAVITY_SIDECAR_CONFIG__ === 'object' &&
+      window.__ANTIGRAVITY_SIDECAR_CONFIG__ !== null
+        ? window.__ANTIGRAVITY_SIDECAR_CONFIG__
+        : null;
+    const rawSearch =
+      (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' &&
+        window.__ANTIGRAVITY_SIDECAR_SEARCH__) ||
+      window.location.search ||
+      '';
+    const search = rawSearch && !rawSearch.startsWith('?') ? `?${rawSearch}` : rawSearch;
+    const params = new URLSearchParams(search);
+    return String(
+      (window.sidecar && window.sidecar.conversationId) ||
+        (injected && injected.conversationId) ||
+        params.get('conversationId') ||
+        ''
+    ).trim();
+  }
+
   let state = {
+    conversationId: null,
     etag: '',
     quota: null,
     settings: {
@@ -1405,8 +1443,8 @@
     if (!session) {
       els.detailHistory.innerHTML =
         state.sessions.length === 0
-          ? '<div class="empty-state"><p class="empty-title">暂无议会讨论</p><p class="empty-sub">在对话中输入 /model-council（或提到“与 GPT 讨论”）即可开启当前会话的智能协同，开启后复杂任务将自动召集双模型互辩。</p></div>'
-          : '<div class="empty-state"><p class="empty-title">暂无选中的议题</p><p class="empty-sub">从左侧选择一条讨论，或清空筛选条件查看历史记录。</p></div>';
+          ? '<div class="empty-state"><p class="empty-title">当前会话暂无议会记录</p><p class="empty-sub">交互记录与当前会话独立绑定。在对话中输入 /model-council（或提到“与 GPT 讨论”），触发双模型协同后记录将实时呈现在这里。</p></div>'
+          : '<div class="empty-state"><p class="empty-title">暂无选中的议题</p><p class="empty-sub">从左侧选择一条讨论，或清空筛选条件查看本会话历史记录。</p></div>';
       return;
     }
 
@@ -1684,17 +1722,48 @@
   }
 
   async function pollState(force = false) {
+    const convId = currentConversationId();
+    if (state.conversationId !== convId) {
+      state.conversationId = convId;
+      state.etag = '';
+      state.sessions = [];
+      state.activeTurn = null;
+      state.selectedRootId = null;
+      state.userReadingHistory = false;
+      state.lastAutoFocusedDispatchId = '';
+      state.followingDispatchId = '';
+      state.openDetailsKeys.clear();
+      state.topologyOverrideByRoot = {};
+      state.menuOpen = false;
+      state.techInfoOpen = false;
+      state.pendingConfirm = null;
+      state.listSig = '';
+      state.detailSig = '';
+      state.activeSig = '';
+      // Immediately clear stale DOM from any previous conversation before network round-trip
+      renderList(true);
+      renderActiveState(true);
+      renderDetail(true);
+      force = true;
+    }
+
     const seq = ++state.pollSeq;
     try {
-      const qs = !force && state.etag ? `?etag=${encodeURIComponent(state.etag)}` : '';
+      const qp = new URLSearchParams();
+      if (convId) qp.set('conversationId', convId);
+      if (!force && state.etag) qp.set('etag', state.etag);
+      const qs = qp.toString() ? `?${qp.toString()}` : '';
       const res = await apiFetch(`/api/state${qs}`);
-      if (!res.ok || seq < state.appliedSeq) return;
+      if (!res.ok || seq < state.appliedSeq || convId !== currentConversationId()) return;
       const data = await res.json();
       if (data.uiVersion && data.uiVersion !== UI_VERSION) {
         window.location.reload();
         return;
       }
-      if (seq < state.appliedSeq) return;
+      if (typeof data.conversationId === 'string' && data.conversationId && data.conversationId !== convId) {
+        return;
+      }
+      if (seq < state.appliedSeq || convId !== currentConversationId()) return;
       state.appliedSeq = seq;
       if (data.unchanged) return;
 
@@ -1819,7 +1888,7 @@
         const did = cancelBtn.getAttribute('data-dispatch-id') || '';
         const res = await apiFetch('/api/cancel-active', {
           method: 'POST',
-          body: JSON.stringify({ dispatchId: did }),
+          body: JSON.stringify({ dispatchId: did, conversationId: currentConversationId() }),
         });
         const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
         if (!data.ok) {
@@ -1925,7 +1994,7 @@
   async function executeSessionAction(sessionId, action, confirmDelete = false) {
     const res = await apiFetch('/api/session-action', {
       method: 'POST',
-      body: JSON.stringify({ sessionId, action, confirmDelete }),
+      body: JSON.stringify({ sessionId, action, confirmDelete, conversationId: currentConversationId() }),
     });
     const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
     if (!data.ok) {

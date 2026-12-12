@@ -22,6 +22,8 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -51,6 +53,7 @@ HISTORY_FILE = DATA_DIR / "history.jsonl"
 HISTORY_LOCK_FILE = DATA_DIR / "history.lock"
 ACTIVE_TURN_FILE = DATA_DIR / "active-turn.json"
 QUOTA_CACHE_FILE = DATA_DIR / "quota-cache.json"
+QUOTA_LOCK_FILE = DATA_DIR / "quota.lock"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 LOCK_FILE = DATA_DIR / "dispatch.lock"
 QUOTA_CACHE_TTL_SEC = 45.0
@@ -372,21 +375,116 @@ def read_lock_holder(lock_path: Path = LOCK_FILE) -> str:
     return ""
 
 
+def conversation_scope_key(agy_conv_id: str) -> str:
+    cid = str(agy_conv_id or "").strip()
+    if not cid:
+        return "global"
+    return hashlib.sha256(cid.encode("utf-8")).hexdigest()[:16]
+
+
+def lock_file_for_conversation(agy_conv_id: str = "") -> Path:
+    key = conversation_scope_key(agy_conv_id)
+    if key == "global":
+        return LOCK_FILE
+    locks_dir = DATA_DIR / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    return locks_dir / f"dispatch-{key}.lock"
+
+
+def active_file_for_conversation(agy_conv_id: str = "") -> Path:
+    key = conversation_scope_key(agy_conv_id)
+    if key == "global":
+        return ACTIVE_TURN_FILE
+    active_dir = DATA_DIR / "active"
+    active_dir.mkdir(parents=True, exist_ok=True)
+    return active_dir / f"turn-{key}.json"
+
+
+_V1_CONV_RE = re.compile(
+    r"^v1/[A-Za-z0-9_-]{1,64}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+)
+
+
+def is_valid_agy_conversation_id(cid: str) -> bool:
+    s = str(cid or "").strip()
+    if not s or ".." in s:
+        return False
+    return bool(UUID_LIKE_RE.match(s) or _V1_CONV_RE.match(s))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirects forbidden for loopback LS ({msg})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+_ROOT_CONV_CACHE: dict[str, str] = {}
+
+
+def resolve_effective_agy_conversation_id(raw_cid: str = "") -> str:
+    """Normalize child subagent conversation IDs to their visible root conversation ID without following redirects."""
+    cid = str(raw_cid or "").strip()
+    if not cid:
+        return ""
+    if cid in _ROOT_CONV_CACHE:
+        return _ROOT_CONV_CACHE[cid]
+    ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if ls_addr and csrf and is_valid_agy_conversation_id(cid):
+        with_scheme = ls_addr if ls_addr.startswith(("http://", "https://")) else f"http://{ls_addr}"
+        try:
+            parsed = urllib.parse.urlparse(with_scheme)
+            if parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.port:
+                req = urllib.request.Request(
+                    f"{parsed.scheme}://{parsed.netloc}/product.v1.ConversationService/GetConversation",
+                    data=json.dumps({"conversationId": cid}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Connect-Protocol-Version": "1",
+                        "x-antigravity-csrf-token": csrf,
+                        "x-codeium-csrf-token": csrf,
+                    },
+                    method="POST",
+                )
+                with _NO_REDIRECT_OPENER.open(req, timeout=0.6) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                conv_obj = payload.get("conversation") if isinstance(payload.get("conversation"), dict) else payload
+                meta_obj = conv_obj.get("metadata") if isinstance(conv_obj, dict) else None
+                root_id = str((meta_obj or {}).get("rootConversationId") or "").strip()
+                resolved = root_id or cid
+                _ROOT_CONV_CACHE[cid] = resolved
+                return resolved
+        except Exception:
+            # Do not cache transient probe failures so subsequent calls can succeed
+            return cid
+    _ROOT_CONV_CACHE[cid] = cid
+    return cid
+
+
 @contextlib.contextmanager
 def serial_dispatch_lock(
     timeout_sec: float = 300.0,
     dispatch_id: str = "",
     phase: str = "",
+    agy_conv_id: str = "",
+    lock_path: Path | None = None,
 ):
-    """Cross-platform single-concurrency lock (`dispatch.lock` -> `history.lock`). Never unlink lock files."""
+    """Cross-platform per-conversation concurrency lock (`dispatch-<conv>.lock` -> `history.lock`). Never unlink lock files."""
     ensure_data_dir()
-    fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+    target_lock = lock_path if lock_path is not None else lock_file_for_conversation(agy_conv_id)
+    target_lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(target_lock), os.O_CREAT | os.O_RDWR, 0o600)
     t0 = time.monotonic()
     next_notice_at = t0 + 15.0
     acquired = False
     try:
         while True:
-            if _try_acquire_os_lock(fd):
+            legacy_same_conv_busy = False
+            if agy_conv_id and target_lock != LOCK_FILE:
+                legacy_act = _read_live_active_file(ACTIVE_TURN_FILE)
+                if legacy_act and str(legacy_act.get("agy_conversation_id") or "").strip() == agy_conv_id:
+                    legacy_same_conv_busy = True
+            if not legacy_same_conv_busy and _try_acquire_os_lock(fd):
                 acquired = True
                 meta = (
                     f"pid={os.getpid()} ts={int(time.time())} "
@@ -397,11 +495,11 @@ def serial_dispatch_lock(
             now_m = time.monotonic()
             waited = now_m - t0
             if waited >= timeout_sec:
-                raise LockBusyError(LOCK_FILE, timeout_sec, read_lock_holder(LOCK_FILE))
+                raise LockBusyError(target_lock, timeout_sec, read_lock_holder(target_lock))
             if now_m >= next_notice_at:
-                holder = read_lock_holder(LOCK_FILE)
+                holder = read_lock_holder(target_lock)
                 print(
-                    f"[model-council] waiting for serial dispatch.lock ({waited:.0f}s/{timeout_sec:.0f}s)"
+                    f"[model-council] waiting for serial {target_lock.name} ({waited:.0f}s/{timeout_sec:.0f}s)"
                     + (f" [{holder}]" if holder else ""),
                     file=sys.stderr,
                 )
@@ -534,25 +632,35 @@ def write_active_turn(state_obj: dict[str, Any]) -> None:
         if k in clean and isinstance(clean[k], str):
             clean[k] = redact(clean[k])
     clean["updated_at"] = time.time()
+    target_file = active_file_for_conversation(str(clean.get("agy_conversation_id") or ""))
     with contextlib.suppress(OSError):
         _atomic_write_bytes(
-            ACTIVE_TURN_FILE,
+            target_file,
             json.dumps(clean, ensure_ascii=False).encode("utf-8"),
             prefix=".active-",
         )
 
 
-def clear_active_turn(dispatch_id: str) -> None:
-    if not dispatch_id or not ACTIVE_TURN_FILE.exists():
+def _clear_active_file_if_matches(file_path: Path, dispatch_id: str) -> None:
+    if not file_path.exists():
         return
     try:
-        raw = json.loads(ACTIVE_TURN_FILE.read_text(encoding="utf-8", errors="replace"))
+        raw = json.loads(file_path.read_text(encoding="utf-8", errors="replace"))
         if isinstance(raw, dict) and raw.get("dispatch_id") not in (None, "", dispatch_id):
             return
     except Exception:
         pass
     with contextlib.suppress(OSError):
-        ACTIVE_TURN_FILE.unlink(missing_ok=True)
+        file_path.unlink(missing_ok=True)
+
+
+def clear_active_turn(dispatch_id: str, agy_conv_id: str = "") -> None:
+    if not dispatch_id:
+        return
+    target_file = active_file_for_conversation(agy_conv_id)
+    _clear_active_file_if_matches(target_file, dispatch_id)
+    if target_file != ACTIVE_TURN_FILE:
+        _clear_active_file_if_matches(ACTIVE_TURN_FILE, dispatch_id)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -583,11 +691,11 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def read_live_active_turn() -> dict[str, Any] | None:
-    if not ACTIVE_TURN_FILE.is_file():
+def _read_live_active_file(file_path: Path) -> dict[str, Any] | None:
+    if not file_path.is_file():
         return None
     try:
-        obj = json.loads(ACTIVE_TURN_FILE.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(file_path.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(obj, dict):
             return None
         pid = int(obj.get("pid") or 0)
@@ -596,6 +704,44 @@ def read_live_active_turn() -> dict[str, Any] | None:
         return obj
     except Exception:
         return None
+
+
+def list_all_live_active_turns() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen_dids: set[str] = set()
+    active_dir = DATA_DIR / "active"
+    if active_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for p in sorted(active_dir.glob("turn-*.json")):
+                obj = _read_live_active_file(p)
+                if obj:
+                    did = str(obj.get("dispatch_id") or "")
+                    if not did or did not in seen_dids:
+                        if did:
+                            seen_dids.add(did)
+                        out.append(obj)
+    legacy = _read_live_active_file(ACTIVE_TURN_FILE)
+    if legacy:
+        did = str(legacy.get("dispatch_id") or "")
+        if not did or did not in seen_dids:
+            out.append(legacy)
+    return out
+
+
+def read_live_active_turn(agy_conv_id: str | None = None) -> dict[str, Any] | None:
+    if agy_conv_id:
+        scoped = _read_live_active_file(active_file_for_conversation(agy_conv_id))
+        if scoped:
+            return scoped
+        legacy = _read_live_active_file(ACTIVE_TURN_FILE)
+        if legacy and str(legacy.get("agy_conversation_id") or "").strip() == agy_conv_id:
+            return legacy
+        return None
+    legacy = _read_live_active_file(ACTIVE_TURN_FILE)
+    if legacy:
+        return legacy
+    all_live = list_all_live_active_turns()
+    return all_live[0] if all_live else None
 
 
 def detect_caller_gemini_model(
@@ -1723,22 +1869,51 @@ def project_cached_quota_for_model(
     return out
 
 
+@contextlib.contextmanager
+def quota_cache_lock(timeout_sec: float = 5.0):
+    ensure_data_dir()
+    q_lock = DATA_DIR / "quota.lock"
+    fd = os.open(str(q_lock), os.O_CREAT | os.O_RDWR, 0o600)
+    t0 = time.monotonic()
+    acquired = False
+    try:
+        while True:
+            if _try_acquire_os_lock(fd):
+                acquired = True
+                break
+            waited = time.monotonic() - t0
+            if waited >= timeout_sec:
+                raise LockBusyError(q_lock, timeout_sec)
+            time.sleep(min(0.1, max(0.02, timeout_sec - waited)))
+        yield
+    finally:
+        if acquired:
+            _release_os_lock(fd)
+        os.close(fd)
+
+
 def save_quota_cache(snap: dict[str, Any]) -> bool:
     try:
-        if (not snap.get("resolved_aliases") or not snap.get("available_models")) and QUOTA_CACHE_FILE.is_file():
-            with contextlib.suppress(Exception):
-                prev = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
-                if isinstance(prev, dict) and prev.get("account_fp") == snap.get("account_fp"):
-                    snap = dict(snap)
-                    if not snap.get("resolved_aliases") and isinstance(prev.get("resolved_aliases"), dict):
-                        snap["resolved_aliases"] = prev["resolved_aliases"]
-                    if not snap.get("available_models") and isinstance(prev.get("available_models"), list):
-                        snap["available_models"] = prev["available_models"]
-        ui_snap = project_cached_quota_for_model(snap, None) or snap
-        payload_bytes = json.dumps(ui_snap, ensure_ascii=False, indent=2).encode("utf-8")
-        _atomic_write_bytes(QUOTA_CACHE_FILE, payload_bytes, prefix=".quota-")
+        with quota_cache_lock(timeout_sec=5.0):
+            if QUOTA_CACHE_FILE.is_file():
+                with contextlib.suppress(Exception):
+                    prev = json.loads(QUOTA_CACHE_FILE.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict) and prev.get("account_fp") == snap.get("account_fp"):
+                        prev_ts = float(prev.get("checked_at") or 0)
+                        new_ts = float(snap.get("checked_at") or 0)
+                        if new_ts > 0 and prev_ts > new_ts:
+                            return True
+                        if not snap.get("resolved_aliases") or not snap.get("available_models"):
+                            snap = dict(snap)
+                            if not snap.get("resolved_aliases") and isinstance(prev.get("resolved_aliases"), dict):
+                                snap["resolved_aliases"] = prev["resolved_aliases"]
+                            if not snap.get("available_models") and isinstance(prev.get("available_models"), list):
+                                snap["available_models"] = prev["available_models"]
+            ui_snap = project_cached_quota_for_model(snap, None) or snap
+            payload_bytes = json.dumps(ui_snap, ensure_ascii=False, indent=2).encode("utf-8")
+            _atomic_write_bytes(QUOTA_CACHE_FILE, payload_bytes, prefix=".quota-")
         return True
-    except OSError as e:
+    except (OSError, LockBusyError) as e:
         print(
             f"[model-council] warning: quota cache update skipped ({redact(str(e))})",
             file=sys.stderr,
@@ -1950,10 +2125,25 @@ def _analyze_session_ancestry_from_records(
     ]
     latest_valid_sid = ""
     latest_valid_did = ""
+    direct_cids: list[str] = []
+    group_cids: list[str] = []
     for ge in group_events:
+        ge_cid = str(ge.get("agy_conversation_id") or "").strip()
+        if ge_cid:
+            if ge_cid not in group_cids:
+                group_cids.append(ge_cid)
+            if str(ge.get("session_id") or "") == session_id and ge_cid not in direct_cids:
+                direct_cids.append(ge_cid)
         if str(ge.get("mode") or "") != "conclude" and str(ge.get("status") or "ok") == "ok":
             latest_valid_sid = str(ge.get("session_id") or "")
             latest_valid_did = str(ge.get("dispatch_id") or "")
+    if len(direct_cids) == 1:
+        found["agy_conversation_id"] = direct_cids[0]
+    elif len(direct_cids) > 1 or len(group_cids) > 1:
+        found["agy_conversation_id"] = ""
+        found["agy_conversation_id_ambiguous"] = True
+    elif len(group_cids) == 1:
+        found["agy_conversation_id"] = group_cids[0]
     found["latest_valid_session_id"] = latest_valid_sid
     found["latest_valid_dispatch_id"] = latest_valid_did
     if group_events:
@@ -1965,7 +2155,9 @@ def _analyze_session_ancestry_from_records(
     return found
 
 
-def lookup_session_history_meta(session_id: str, lock_timeout: float = 10.0) -> dict[str, Any]:
+def lookup_session_history_meta(
+    session_id: str, lock_timeout: float = 10.0, strict_errors: bool = False
+) -> dict[str, Any]:
     _maybe_migrate_legacy_data_once()
     if not session_id or not HISTORY_FILE.is_file():
         return {}
@@ -1974,6 +2166,8 @@ def lookup_session_history_meta(session_id: str, lock_timeout: float = 10.0) -> 
             _, records = _read_history_records_locked()
         return _analyze_session_ancestry_from_records(records, session_id)
     except Exception:
+        if strict_errors:
+            raise
         return {}
 
 
@@ -2060,7 +2254,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
 
     lock_timeout = float(getattr(args, "lock_timeout", 60.0))
-    with serial_dispatch_lock(timeout_sec=lock_timeout, phase="doctor"):
+    doc_conv_id = resolve_effective_agy_conversation_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    with serial_dispatch_lock(timeout_sec=lock_timeout, phase="doctor", agy_conv_id=doc_conv_id):
         sampled_at = time.time()
         with AppServerClient(codex_bin) as client:
             r_acc = client.call("account/read", {})
@@ -2106,7 +2301,8 @@ def cmd_quota(args: argparse.Namespace) -> int:
         codex_bin = find_codex_bin()
         audit = audit_reverse_proxy_risks()
         try:
-            with serial_dispatch_lock(timeout_sec=args.lock_timeout, phase="quota"):
+            q_conv_id = resolve_effective_agy_conversation_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+            with serial_dispatch_lock(timeout_sec=args.lock_timeout, phase="quota", agy_conv_id=q_conv_id):
                 sampled_at = time.time()
                 with AppServerClient(codex_bin) as client:
                     r_acc = client.call("account/read", {})
@@ -2297,7 +2493,26 @@ def dispatch_turn(
     outbound_prompt_text = f"{safe_prompt_text}{context_appendix}" if context_appendix else safe_prompt_text
     has_images = bool(getattr(args, "image", None))
     audit = audit_reverse_proxy_risks()
-    agy_conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    raw_env_conv_id = resolve_effective_agy_conversation_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    pre_resume_meta = (
+        lookup_session_history_meta(resume_session_id, strict_errors=True) if resume_session_id else {}
+    )
+    if resume_session_id and pre_resume_meta.get("agy_conversation_id_ambiguous"):
+        print(
+            f"[model-council] session {resume_session_id} has ambiguous multi-conversation history; "
+            "start a fresh council session in this conversation.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    prev_conv_id = str(pre_resume_meta.get("agy_conversation_id") or "").strip()
+    if resume_session_id and raw_env_conv_id and prev_conv_id and raw_env_conv_id != prev_conv_id:
+        print(
+            f"[model-council] session {resume_session_id} belongs to another Antigravity conversation "
+            f"({prev_conv_id}); start a fresh council session in this conversation ({raw_env_conv_id}).",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    agy_conv_id = raw_env_conv_id or prev_conv_id
     caller_model, caller_effort = detect_caller_gemini_model(
         agy_conv_id,
         getattr(args, "caller_model", None),
@@ -2308,12 +2523,28 @@ def dispatch_turn(
     dispatch_id = uuid.uuid4().hex[:12]
 
     with serial_dispatch_lock(
-        timeout_sec=args.lock_timeout, dispatch_id=dispatch_id, phase=f"{mode_label}:{phase}"
+        timeout_sec=args.lock_timeout,
+        dispatch_id=dispatch_id,
+        phase=f"{mode_label}:{phase}",
+        agy_conv_id=agy_conv_id,
     ):
         t0 = time.monotonic()
         started_epoch = time.time()
         turn_settings = load_settings()
-        prev_meta = lookup_session_history_meta(resume_session_id) if resume_session_id else {}
+        prev_meta = (
+            lookup_session_history_meta(resume_session_id, strict_errors=True) if resume_session_id else {}
+        )
+        locked_prev_conv = str(prev_meta.get("agy_conversation_id") or "").strip()
+        if resume_session_id and (
+            prev_meta.get("agy_conversation_id_ambiguous")
+            or (raw_env_conv_id and locked_prev_conv and raw_env_conv_id != locked_prev_conv)
+        ):
+            print(
+                f"[model-council] session {resume_session_id} belongs to another Antigravity conversation; "
+                "start a fresh council session in this conversation.",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
         title = (
             explicit_title
             or str(prev_meta.get("title") or "").strip()
@@ -2932,7 +3163,7 @@ def dispatch_turn(
                 return EXIT_OK if ok else EXIT_ERROR
         finally:
             if not args.ephemeral:
-                clear_active_turn(dispatch_id)
+                clear_active_turn(dispatch_id, agy_conv_id=agy_conv_id)
 
 
 def cmd_discuss(args: argparse.Namespace) -> int:
@@ -3148,8 +3379,7 @@ def cmd_conclude(args: argparse.Namespace) -> int:
         print("[model-council] --session is required for conclude", file=sys.stderr)
         return EXIT_USAGE
 
-    agy_conv_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-    caller_model, caller_effort = detect_caller_gemini_model(agy_conv_id)
+    raw_env_conv_id = resolve_effective_agy_conversation_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
 
     with history_file_lock(timeout_sec=args.lock_timeout):
         existing_lines, records = _read_history_records_locked()
@@ -3160,6 +3390,22 @@ def cmd_conclude(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return EXIT_USAGE
+        if meta.get("agy_conversation_id_ambiguous"):
+            print(
+                f"[model-council] session {session_id} has ambiguous multi-conversation ownership; refusing conclude.",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        meta_conv_id = str(meta.get("agy_conversation_id") or "").strip()
+        if raw_env_conv_id and meta_conv_id and raw_env_conv_id != meta_conv_id:
+            print(
+                f"[model-council] cannot conclude session {session_id} belonging to another Antigravity conversation "
+                f"({meta_conv_id}) from conversation {raw_env_conv_id}.",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        agy_conv_id = raw_env_conv_id or meta_conv_id
+        caller_model, caller_effort = detect_caller_gemini_model(agy_conv_id)
         latest_valid_sid = str(meta.get("latest_valid_session_id") or "")
         if latest_valid_sid and latest_valid_sid != session_id:
             print(
@@ -3180,8 +3426,7 @@ def cmd_conclude(args: argparse.Namespace) -> int:
             return EXIT_USAGE
 
         root_sid = str(meta.get("root_session_id") or session_id)
-        live_active = read_live_active_turn()
-        if live_active:
+        for live_active in list_all_live_active_turns():
             act_root = str(live_active.get("root_session_id") or live_active.get("session_id") or "")
             act_mode = str(live_active.get("mode") or "")
             act_sbx = str(live_active.get("sandbox") or "")
@@ -3333,6 +3578,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
     action = args.action
     source = getattr(args, "source", "manual") or "manual"
+    expected_conv = resolve_effective_agy_conversation_id(
+        (getattr(args, "conversation", None) or "").strip()
+        or (os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "") if source == "manual" else "")
+    )
     if action == "delete_both" and not args.confirm_delete:
         print(
             "[model-council] action=delete_both permanently deletes Codex threads; pass --confirm-delete.",
@@ -3340,25 +3589,42 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         )
         return EXIT_USAGE
 
-    def _guard_not_active(root_sid: str, target: str) -> bool:
-        live = read_live_active_turn()
-        if not live:
+    def _check_conv_ownership(root_sid: str, agy_ids: set[str]) -> bool:
+        if not expected_conv:
             return True
-        act_root = str(live.get("root_session_id") or live.get("session_id") or "")
-        if act_root in (root_sid, target) or str(live.get("session_id") or "") in (root_sid, target):
+        if agy_ids and expected_conv not in agy_ids:
             print(
-                f"[model-council] cannot {action} active in-flight session {root_sid}",
+                f"[model-council] refused {action}: session {root_sid} belongs to another Antigravity conversation.",
+                file=sys.stderr,
+            )
+            return False
+        if len(agy_ids) > 1 and not args.force_shared:
+            print(
+                f"[model-council] refused {action}: session {root_sid} is shared across multiple conversations.",
                 file=sys.stderr,
             )
             return False
         return True
 
+    def _guard_not_active(root_sid: str, target: str) -> bool:
+        for live in list_all_live_active_turns():
+            act_root = str(live.get("root_session_id") or live.get("session_id") or "")
+            if act_root in (root_sid, target) or str(live.get("session_id") or "") in (root_sid, target):
+                print(
+                    f"[model-council] cannot {action} active in-flight session {root_sid}",
+                    file=sys.stderr,
+                )
+                return False
+        return True
+
     if action == "remove_local":
         with history_file_lock(timeout_sec=args.lock_timeout):
             kept_lines, records = _read_history_records_locked()
-            root_sid, _, _, matched_idxs, _, _ = _collect_root_group_records(records, target_sid)
+            root_sid, _, agy_ids, matched_idxs, _, _ = _collect_root_group_records(records, target_sid)
             if not matched_idxs:
                 print(f"[model-council] session not found in history: {target_sid}", file=sys.stderr)
+                return EXIT_USAGE
+            if not _check_conv_ownership(root_sid, agy_ids):
                 return EXIT_USAGE
             if not _guard_not_active(root_sid, target_sid):
                 return EXIT_LOCK_BUSY
@@ -3370,7 +3636,20 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     codex_bin = find_codex_bin()
-    with serial_dispatch_lock(timeout_sec=args.lock_timeout, phase=f"cleanup:{action}"):
+    with history_file_lock(timeout_sec=15.0):
+        _, pre_records = _read_history_records_locked()
+    pre_root_sid, _, pre_agy_ids, pre_matched_idxs, _, _ = _collect_root_group_records(pre_records, target_sid)
+    if not pre_matched_idxs:
+        print(f"[model-council] session not found in history: {target_sid}", file=sys.stderr)
+        return EXIT_USAGE
+    if not _check_conv_ownership(pre_root_sid, pre_agy_ids):
+        return EXIT_USAGE
+    cleanup_conv_id = expected_conv or next(iter(pre_agy_ids), "")
+    with serial_dispatch_lock(
+        timeout_sec=args.lock_timeout,
+        phase=f"cleanup:{action}",
+        agy_conv_id=cleanup_conv_id,
+    ):
         with history_file_lock(timeout_sec=15.0):
             _, pre_records = _read_history_records_locked()
         root_sid, thread_ids, agy_ids, matched_idxs, cur_lc, cur_src = _collect_root_group_records(
@@ -3378,6 +3657,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         )
         if not matched_idxs:
             print(f"[model-council] session not found in history: {target_sid}", file=sys.stderr)
+            return EXIT_USAGE
+        if not _check_conv_ownership(root_sid, agy_ids):
             return EXIT_USAGE
         if not _guard_not_active(root_sid, target_sid):
             return EXIT_LOCK_BUSY
@@ -3691,6 +3972,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cln.add_argument("--confirm-delete", action="store_true", help="Required confirmation for delete_both")
     p_cln.add_argument("--force-shared", action="store_true", help="Allow deleting session shared across multiple conversations")
+    p_cln.add_argument("--conversation", help="Expected Antigravity conversation ID for ownership verification")
     p_cln.add_argument("--lock-timeout", type=float, default=5.0, help="Max wait for lock")
     p_cln.set_defaults(func=cmd_cleanup)
 

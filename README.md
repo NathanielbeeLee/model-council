@@ -7,7 +7,7 @@
 **为 Google Antigravity 打造的异构双模型对等思辨、共识共创与交叉终审插件**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.3.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.4.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#安装指南)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -32,7 +32,8 @@
 
 ## 核心特性
 
-### 0. 会话级按需开启 + 开启后按复杂度智能分流（零无端打扰）
+### 0. 会话级按需开启 + 会话级记录严格隔离（零无端打扰、零串记录）
+- **一会话一独立记录池**：`模型议会` 面板通过 Antigravity 会话 ID 与当前窗口对话严格绑定——每个会话只显示**归属当前会话自己**的 GPT 讨论、实时进度与共识记录，多开会话并行工作互不串台、互不阻塞。
 - **新会话默认静默关闭**：任何新对话若从未输入 `/model-council`，也未口头提及“与 GPT 讨论 / 用模型议会”，主模型全程自行处理，**绝不擅自拉起 GPT 或消耗额度**。
 - **一次开启，全会话智能分流**：在会话开头或中途任意一轮输入 `/model-council`（或明确要求与 GPT 讨论）后，当前会话即进入**议会激活态**——后续轮次无需重复敲 `/model-council`，主模型会自动对**方案调研、功能/UI 设计、跨模块或高风险编码、交付前终审**召集 GPT 互辩，而对**日常简单问答与低风险小改**直接回复。
 - **收放自如**：激活后某轮说“这次不用找 GPT”可单次跳过；说“后面不用找 GPT 了 / 关闭模型议会”可随时退回静默模式。

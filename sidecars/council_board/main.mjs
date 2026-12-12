@@ -10,9 +10,48 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const UI_VERSION = '4.3.0';
+const UI_VERSION = '4.4.0';
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const CONV_ID_RE = /^[0-9a-fA-F-]{8,}$/;
+const V1_REALM_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const V1_ACTOR_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?$/;
+const V1_LEAF_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+export function isValidConversationId(id) {
+  if (typeof id !== 'string') return false;
+  const s = id.trim();
+  if (!s) return false;
+  if (CONV_ID_RE.test(s)) return true;
+  if (!s.startsWith('v1/') || s.includes('..')) return false;
+  const parts = s.split('/');
+  return parts.length === 4 && V1_REALM_RE.test(parts[1]) && V1_ACTOR_RE.test(parts[2]) && V1_LEAF_RE.test(parts[3]);
+}
+
+export function conversationScopeKey(id) {
+  const s = String(id || '').trim();
+  if (!s) return 'global';
+  return createHash('sha256').update(s).digest('hex').slice(0, 16);
+}
+
+export function sessionMatchesConversation(session, convId) {
+  const cid = String(convId || '').trim();
+  if (!cid || !session) return false;
+  if (session.agyConversationId === cid) return true;
+  return Array.isArray(session.agyConversationIds) && session.agyConversationIds.includes(cid);
+}
+
+export function resolveBoundConversationId(requestConvId, hostConfigConvId) {
+  const hostConv = String(hostConfigConvId || '').trim();
+  const reqConv = String(requestConvId || '').trim();
+  if (hostConv) {
+    if (reqConv && reqConv !== hostConv) {
+      return { ok: false, conversationId: '' };
+    }
+    return { ok: true, conversationId: hostConv };
+  }
+  return { ok: true, conversationId: reqConv };
+}
 const STRIP_CHILD_ENV_KEYS = new Set([
   'ANTIGRAVITY_CSRF_TOKEN',
   'ANTIGRAVITY_SIDECAR_UI_TOKEN',
@@ -38,7 +77,9 @@ export function resolveDataPaths(overrideDir) {
     historyFile: join(dataDir, 'history.jsonl'),
     quotaFile: join(dataDir, 'quota-cache.json'),
     activeFile: join(dataDir, 'active-turn.json'),
+    activeDir: join(dataDir, 'active'),
     lockFile: join(dataDir, 'dispatch.lock'),
+    locksDir: join(dataDir, 'locks'),
     settingsFile: join(dataDir, 'settings.json'),
   };
 }
@@ -255,15 +296,21 @@ export function readSessions(quota, paths = resolveDataPaths()) {
 
   const parentMap = new Map();
   const explicitRootMap = new Map();
+  const directConvBySid = new Map();
+  const convSetByRoot = new Map();
   for (const t of turns) {
     const sid = t.session_id ? String(t.session_id) : '';
     const psid = t.parent_session_id ? String(t.parent_session_id) : '';
     const rsid = t.root_session_id ? String(t.root_session_id) : '';
+    const cid = t.agy_conversation_id ? String(t.agy_conversation_id).trim() : '';
     if (sid && psid && sid !== psid) {
       parentMap.set(sid, psid);
     }
     if (sid && rsid) {
       explicitRootMap.set(sid, rsid);
+    }
+    if (sid && cid && !directConvBySid.has(sid)) {
+      directConvBySid.set(sid, cid);
     }
   }
 
@@ -278,6 +325,15 @@ export function readSessions(quota, paths = resolveDataPaths()) {
       if (explicitRootMap.has(cur)) return explicitRootMap.get(cur);
     }
     return cur;
+  }
+
+  for (const t of turns) {
+    const sid = String(t.session_id || '');
+    const cid = t.agy_conversation_id ? String(t.agy_conversation_id).trim() : '';
+    if (!cid) continue;
+    const rId = resolveRoot(sid, t.root_session_id);
+    if (!convSetByRoot.has(rId)) convSetByRoot.set(rId, new Set());
+    convSetByRoot.get(rId).add(cid);
   }
 
   const quotaFp = quota && quota.account_fp ? String(quota.account_fp) : '';
@@ -332,7 +388,18 @@ export function readSessions(quota, paths = resolveDataPaths()) {
     const recModel = String(t.model || '').trim();
     const recEffort = String(t.effort || '').trim();
 
-    let group = grouped.get(rootId);
+    const rootConvs = convSetByRoot.get(rootId);
+    const inferredConv =
+      String(t.agy_conversation_id || '').trim() ||
+      directConvBySid.get(sid) ||
+      (rootConvs && rootConvs.size === 1 ? Array.from(rootConvs)[0] : '');
+    const recConvId = inferredConv;
+    let groupKey = rootConvs && rootConvs.size > 1 ? `${recConvId || 'unassigned'}::${rootId}` : rootId;
+    let group = grouped.get(groupKey);
+    if (group && group.agyConversationId && recConvId && group.agyConversationId !== recConvId) {
+      groupKey = `${recConvId}::${rootId}`;
+      group = grouped.get(groupKey);
+    }
     if (!group) {
       group = {
         rootSessionId: rootId,
@@ -358,8 +425,8 @@ export function readSessions(quota, paths = resolveDataPaths()) {
         accountLabel: lbl,
         accountHistory: [],
         planType: plan,
-        agyConversationId: String(t.agy_conversation_id || ''),
-        agyConversationIds: t.agy_conversation_id ? [String(t.agy_conversation_id)] : [],
+        agyConversationId: recConvId,
+        agyConversationIds: recConvId ? [recConvId] : [],
         status: turnStatus,
         lastExecStatus: null,
         startedAt: Number(t.ts || 0),
@@ -373,7 +440,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
         priorConclusion: null,
         turns: [],
       };
-      grouped.set(rootId, group);
+      grouped.set(groupKey, group);
     }
 
     const ts = Number(t.ts || 0);
@@ -532,15 +599,11 @@ export function readSessions(quota, paths = resolveDataPaths()) {
   return { sessions, allSessions, totalTurns: visibleTurnCount, knownDispatchIds };
 }
 
-export function readActiveTurn(
-  knownDispatchIds = new Set(),
-  paths = resolveDataPaths(),
-  pidCheck = isPidAlive
-) {
-  if (!existsSync(paths.activeFile)) return null;
+function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, pidCheck) {
+  if (!existsSync(activeFilePath)) return null;
   let obj = null;
   try {
-    obj = JSON.parse(readFileSync(paths.activeFile, 'utf-8'));
+    obj = JSON.parse(readFileSync(activeFilePath, 'utf-8'));
   } catch {
     return null;
   }
@@ -556,9 +619,13 @@ export function readActiveTurn(
     return null;
   }
 
-  if (existsSync(paths.lockFile)) {
-    const lockRaw = readLockMetadataSafe(paths.lockFile);
+  if (lockFilePath && existsSync(lockFilePath)) {
+    const lockRaw = readLockMetadataSafe(lockFilePath);
+    const mPid = lockRaw.match(/\bpid=(\d+)/);
     const mDid = lockRaw.match(/\bdispatch_id=([^\s]+)/);
+    if (mPid && Number(mPid[1]) !== pid) {
+      return null;
+    }
     if (mDid && mDid[1] !== 'probe' && did && mDid[1] !== did) {
       return null;
     }
@@ -597,14 +664,80 @@ export function readActiveTurn(
     accountFp: String(obj.account_fp || ''),
     accountLabel: String(obj.account_label || ''),
     planType: String(obj.plan_type || ''),
-    agyConversationId: String(obj.agy_conversation_id || ''),
+    agyConversationId: String(obj.agy_conversation_id || '').trim(),
     startedAt,
     updatedAt,
     isoTime: String(obj.iso_time || ''),
     prompt: String(obj.prompt || ''),
     contextFiles: Array.isArray(obj.context_files) ? obj.context_files : [],
     partialResponse: String(obj.partial_response || ''),
+    _lockFilePath: lockFilePath || '',
   };
+}
+
+export function listAllLiveActiveTurns(
+  knownDispatchIds = new Set(),
+  paths = resolveDataPaths(),
+  pidCheck = isPidAlive
+) {
+  const out = [];
+  const seenDids = new Set();
+  if (paths.activeDir && existsSync(paths.activeDir)) {
+    try {
+      const files = readdirSync(paths.activeDir).filter((f) => /^turn-[0-9a-f]+\.json$/.test(f)).sort();
+      for (const f of files) {
+        const key = f.slice(5, -5);
+        const lockP = paths.locksDir ? join(paths.locksDir, `dispatch-${key}.lock`) : '';
+        const act = parseSingleActiveFile(join(paths.activeDir, f), lockP, knownDispatchIds, pidCheck);
+        if (act && (!act.dispatchId || !seenDids.has(act.dispatchId))) {
+          if (act.dispatchId) seenDids.add(act.dispatchId);
+          out.push(act);
+        }
+      }
+    } catch {
+      // ignore transient activeDir scan error
+    }
+  }
+  const legacy = parseSingleActiveFile(paths.activeFile, paths.lockFile, knownDispatchIds, pidCheck);
+  if (legacy && (!legacy.dispatchId || !seenDids.has(legacy.dispatchId))) {
+    out.push(legacy);
+  }
+  return out;
+}
+
+export function readActiveTurnForConversation(
+  conversationId,
+  knownDispatchIds = new Set(),
+  paths = resolveDataPaths(),
+  pidCheck = isPidAlive
+) {
+  const cid = String(conversationId || '').trim();
+  if (!isValidConversationId(cid)) return null;
+  const key = conversationScopeKey(cid);
+  const scopedFile = paths.activeDir ? join(paths.activeDir, `turn-${key}.json`) : '';
+  const scopedLock = paths.locksDir ? join(paths.locksDir, `dispatch-${key}.lock`) : '';
+  if (scopedFile) {
+    const scoped = parseSingleActiveFile(scopedFile, scopedLock, knownDispatchIds, pidCheck);
+    if (scoped && (!scoped.agyConversationId || scoped.agyConversationId === cid)) {
+      return scoped;
+    }
+  }
+  const legacy = parseSingleActiveFile(paths.activeFile, paths.lockFile, knownDispatchIds, pidCheck);
+  if (legacy && legacy.agyConversationId === cid) {
+    return legacy;
+  }
+  return null;
+}
+
+export function readActiveTurn(
+  knownDispatchIds = new Set(),
+  paths = resolveDataPaths(),
+  pidCheck = isPidAlive
+) {
+  const legacy = parseSingleActiveFile(paths.activeFile, paths.lockFile, knownDispatchIds, pidCheck);
+  if (legacy) return legacy;
+  const all = listAllLiveActiveTurns(knownDispatchIds, paths, pidCheck);
+  return all.length > 0 ? all[0] : null;
 }
 
 export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
@@ -806,16 +939,94 @@ function getParsedHistoryAndQuota(paths = resolveDataPaths()) {
   return { diskSig, quota, settings, sessions, allSessions, totalTurns, knownDispatchIds };
 }
 
-export function buildBoardState(clientEtag = '', paths = resolveDataPaths(), pidCheck = isPidAlive) {
+function stripInternalActiveFields(activeTurn) {
+  if (!activeTurn) return null;
+  const out = Object.assign({}, activeTurn);
+  delete out._lockFilePath;
+  return out;
+}
+
+export function buildBoardState(
+  clientEtag = '',
+  paths = resolveDataPaths(),
+  pidCheck = isPidAlive,
+  options = {}
+) {
   const {
     diskSig,
     quota,
     settings,
-    sessions: baseSessions,
+    sessions: allVisibleSessions,
     totalTurns,
     knownDispatchIds,
   } = getParsedHistoryAndQuota(paths);
-  const activeTurn = readActiveTurn(knownDispatchIds, paths, pidCheck);
+
+  const strictScope = Boolean(options && options.strictConversationScope);
+  const convId = String((options && options.conversationId) || '').trim();
+  const sharedMetaSig = `${safeStatSig(paths.quotaFile)}|${safeStatSig(paths.settingsFile)}`;
+
+  if (strictScope || convId) {
+    if (!isValidConversationId(convId)) {
+      const emptyEtag = createHash('sha256')
+        .update(`${UI_VERSION}|conv:none|${sharedMetaSig}`)
+        .digest('hex')
+        .slice(0, 20);
+      if (clientEtag && clientEtag === emptyEtag) {
+        return { unchanged: true, etag: emptyEtag, uiVersion: UI_VERSION, conversationId: '' };
+      }
+      return {
+        unchanged: false,
+        etag: emptyEtag,
+        uiVersion: UI_VERSION,
+        conversationId: '',
+        quota,
+        settings,
+        activeTurn: null,
+        sessions: [],
+        totalTurns: 0,
+        serverTime: Date.now(),
+      };
+    }
+
+    const scopedBaseSessions = allVisibleSessions.filter((s) => sessionMatchesConversation(s, convId));
+    const scopedHistorySig = scopedBaseSessions
+      .map(
+        (s) =>
+          `${s.rootSessionId}:${s.updatedAt}:${s.turns.length}:${s.dialogueRounds}:${s.activeVerdict || ''}:${s.archived ? 1 : 0}:${s.status || ''}`
+      )
+      .join(',');
+    const activeTurn = stripInternalActiveFields(
+      readActiveTurnForConversation(convId, knownDispatchIds, paths, pidCheck)
+    );
+    const activeSig = activeTurn
+      ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialResponse.length}`
+      : 'idle';
+    const etag = createHash('sha256')
+      .update(`${UI_VERSION}|conv:${convId}|${sharedMetaSig}|${scopedHistorySig}|${activeSig}`)
+      .digest('hex')
+      .slice(0, 20);
+    if (clientEtag && clientEtag === etag) {
+      return { unchanged: true, etag, uiVersion: UI_VERSION, conversationId: convId };
+    }
+    const sessions = mergeActiveTurnIntoSessions(scopedBaseSessions, activeTurn, quota);
+    const scopedTurnCount =
+      scopedBaseSessions.reduce((acc, s) => acc + (Array.isArray(s.turns) ? s.turns.length : 0), 0) +
+      (activeTurn ? 1 : 0);
+    return {
+      unchanged: false,
+      etag,
+      uiVersion: UI_VERSION,
+      conversationId: convId,
+      quota,
+      settings,
+      activeTurn,
+      sessions,
+      totalTurns: scopedTurnCount,
+      serverTime: Date.now(),
+    };
+  }
+
+  const activeTurn = stripInternalActiveFields(readActiveTurn(knownDispatchIds, paths, pidCheck));
   const activeSig = activeTurn
     ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialResponse.length}`
     : 'idle';
@@ -827,7 +1038,7 @@ export function buildBoardState(clientEtag = '', paths = resolveDataPaths(), pid
   if (clientEtag && clientEtag === etag) {
     return { unchanged: true, etag, uiVersion: UI_VERSION };
   }
-  const sessions = mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota);
+  const sessions = mergeActiveTurnIntoSessions(allVisibleSessions, activeTurn, quota);
   return {
     unchanged: false,
     etag,
@@ -955,7 +1166,12 @@ async function updateBoardSettings(payload = {}) {
   return { ok: true, settings };
 }
 
-async function runSessionCleanupAction(payload, source = 'manual', lockTimeoutSec = '2.5') {
+export async function runSessionCleanupAction(
+  payload,
+  source = 'manual',
+  lockTimeoutSec = '2.5',
+  paths = resolveDataPaths()
+) {
   const sid = String((payload && payload.sessionId) || '').trim();
   const action = String((payload && payload.action) || '').trim();
   const allowed =
@@ -964,6 +1180,22 @@ async function runSessionCleanupAction(payload, source = 'manual', lockTimeoutSe
       : ['archive', 'unarchive', 'remove_local'];
   if (!sid || sid.startsWith('live-') || !allowed.includes(action)) {
     return { ok: false, error: '无效的会话或操作类型' };
+  }
+  let reqConv = '';
+  if (source === 'manual' && payload && (payload.enforceConversationScope || payload.conversationId)) {
+    reqConv = String(payload.conversationId || '').trim();
+    if (!isValidConversationId(reqConv)) {
+      return { ok: false, error: '未识别到当前会话上下文，拒绝执行操作' };
+    }
+    const { allSessions } = getParsedHistoryAndQuota(paths);
+    const targetGroup = (allSessions || []).find(
+      (g) =>
+        sessionMatchesConversation(g, reqConv) &&
+        (g.rootSessionId === sid || g.latestSessionId === sid || g.displaySessionId === sid)
+    );
+    if (!targetGroup) {
+      return { ok: false, error: '该议题不属于当前会话，拒绝跨会话操作' };
+    }
   }
   const args = [
     'cleanup',
@@ -976,6 +1208,9 @@ async function runSessionCleanupAction(payload, source = 'manual', lockTimeoutSe
     '--lock-timeout',
     String(lockTimeoutSec),
   ];
+  if (reqConv) {
+    args.push('--conversation', reqConv);
+  }
   const { code, stderr, err } = await execDispatchScript(args, 25000);
   cachedParsedSig = '';
   if (code === 0) {
@@ -1145,16 +1380,24 @@ async function runLifecycleSyncCycle() {
     const { allSessions, knownDispatchIds } = getParsedHistoryAndQuota(paths);
     if (!Array.isArray(allSessions) || allSessions.length === 0) return;
 
-    // Skip cycle quietly while a Codex dispatch turn is actively running
-    const activeTurn = readActiveTurn(knownDispatchIds, paths, isPidAlive);
-    if (activeTurn) return;
+    // Skip cycle quietly for conversations that currently have an active in-flight turn
+    const liveTurns = listAllLiveActiveTurns(knownDispatchIds, paths, isPidAlive);
+    const busyRoots = new Set(liveTurns.map((lt) => lt.rootSessionId || lt.sessionId).filter(Boolean));
+    const busyConvs = new Set(liveTurns.map((lt) => lt.agyConversationId).filter(Boolean));
 
     const convProbeCache = new Map();
     for (const group of allSessions) {
       const cids = Array.isArray(group.agyConversationIds)
         ? group.agyConversationIds.filter((c) => UUID_RE.test(String(c || '')))
         : [];
-      if (cids.length === 0 || group.isLive) continue;
+      if (
+        cids.length === 0 ||
+        group.isLive ||
+        busyRoots.has(group.rootSessionId) ||
+        cids.some((c) => busyConvs.has(c))
+      ) {
+        continue;
+      }
 
       const results = [];
       for (const cid of cids) {
@@ -1201,17 +1444,25 @@ function scheduleLifecycleSyncLoop(delayMs = 18000) {
 
 export function cancelVerifiedActiveTurn(payload = {}, paths = resolveDataPaths()) {
   const reqDid = String(payload.dispatchId || '').trim();
-  const active = readActiveTurn(new Set(), paths, isPidAlive);
+  const reqConv = String(payload.conversationId || '').trim();
+  const enforceScope = Boolean(payload.enforceConversationScope || reqConv);
+  if (enforceScope && !isValidConversationId(reqConv)) {
+    return { ok: false, error: '未识别到当前会话上下文，拒绝跨会话终止' };
+  }
+  const active = enforceScope
+    ? readActiveTurnForConversation(reqConv, new Set(), paths, isPidAlive)
+    : readActiveTurn(new Set(), paths, isPidAlive);
   if (!active || !active.pid) {
-    return { ok: false, error: '当前没有正在运行的协同任务' };
+    return { ok: false, error: '当前会话没有正在运行的协同任务' };
   }
   if (!reqDid || !active.dispatchId || reqDid !== active.dispatchId) {
     return { ok: false, error: '该任务已结束或调度标识不匹配' };
   }
-  if (!existsSync(paths.lockFile)) {
+  const targetLockFile = active._lockFilePath || paths.lockFile;
+  if (!targetLockFile || !existsSync(targetLockFile)) {
     return { ok: false, error: '未检测到活动调度锁' };
   }
-  const lockRaw = readLockMetadataSafe(paths.lockFile);
+  const lockRaw = readLockMetadataSafe(targetLockFile);
   if (!lockRaw) {
     return { ok: false, error: '读取调度锁失败' };
   }
@@ -1292,7 +1543,13 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
 
   app.api(
     '/api/state',
-    (data) => buildBoardState(data && data.etag ? String(data.etag) : ''),
+    (data) => {
+      const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
+      return buildBoardState(data && data.etag ? String(data.etag) : '', resolveDataPaths(), isPidAlive, {
+        conversationId: bound.ok ? bound.conversationId : '',
+        strictConversationScope: true,
+      });
+    },
     'GET'
   );
 
@@ -1311,13 +1568,31 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
 
   app.api(
     '/api/session-action',
-    async (data) => await runSessionCleanupAction(data || {}, 'manual', '2.5'),
+    async (data) => {
+      const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
+      if (!bound.ok) {
+        return { ok: false, error: '请求会话标识与当前宿主会话不一致，已拒绝' };
+      }
+      return await runSessionCleanupAction(
+        Object.assign({}, data || {}, { conversationId: bound.conversationId, enforceConversationScope: true }),
+        'manual',
+        '2.5'
+      );
+    },
     'POST'
   );
 
   app.api(
     '/api/cancel-active',
-    (data) => cancelVerifiedActiveTurn(data || {}),
+    (data) => {
+      const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
+      if (!bound.ok) {
+        return { ok: false, error: '请求会话标识与当前宿主会话不一致，已拒绝' };
+      }
+      return cancelVerifiedActiveTurn(
+        Object.assign({}, data || {}, { conversationId: bound.conversationId, enforceConversationScope: true })
+      );
+    },
     'POST'
   );
 

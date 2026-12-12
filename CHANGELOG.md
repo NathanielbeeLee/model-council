@@ -2,6 +2,13 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.4.0] - 2026-12-12
+
+### Changed
+- **Strict per-conversation board isolation**: `council_board` now binds to the host pane's active Antigravity `conversationId` (`window.sidecar.conversationId` / `app.config.conversationId`), returning only discussions and live turns belonging to that conversation (never leaking records or in-flight banners from other conversations, and isolating ETags and mutation actions per conversation).
+- **Per-conversation dispatch locks & active-turn tracking**: `council_dispatch.py` now partitions dispatch locks (`.data/locks/dispatch-<conv>.lock`) and live turn state (`.data/active/turn-<conv>.json`) by Antigravity conversation ID (with a separate `quota.lock` for quota probes), allowing multiple open Antigravity conversations to consult GPT concurrently without blocking each other or clobbering live state.
+- **Cross-conversation session guard & terminal inheritance**: `resume` and `conclude` automatically inherit `agy_conversation_id` when invoked manually in a terminal without `ANTIGRAVITY_CONVERSATION_ID`, and reject accidental cross-conversation `--session` references.
+
 ## [4.3.0] - 2026-12-12
 
 ### Changed

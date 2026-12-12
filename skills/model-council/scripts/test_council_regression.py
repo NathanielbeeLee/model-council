@@ -62,6 +62,9 @@ class CodexDispatchV23Tests(unittest.TestCase):
                 "MODEL_COUNCIL_CALLER_EFFORT",
                 "CODEX_ORCHESTRATOR_CALLER_MODEL",
                 "CODEX_ORCHESTRATOR_CALLER_EFFORT",
+                "ANTIGRAVITY_CONVERSATION_ID",
+                "ANTIGRAVITY_LS_ADDRESS",
+                "ANTIGRAVITY_CSRF_TOKEN",
             )
         }
         env["MODEL_COUNCIL_DATA_DIR"] = str(self.td)
@@ -765,6 +768,96 @@ class CodexDispatchV23Tests(unittest.TestCase):
             (new_data / "history.jsonl").unlink()
             cd.ensure_data_dir()
             self.assertFalse((new_data / "history.jsonl").exists())
+
+    def test_v44_per_conversation_lock_active_turn_and_cross_conv_session_guard(self) -> None:
+        conv_a = "aaaaaaaa-1111-4111-8111-111111111111"
+        conv_b = "bbbbbbbb-2222-4222-8222-222222222222"
+
+        # 1. Per-conversation locks do NOT block each other across two concurrent conversations!
+        with cd.serial_dispatch_lock(timeout_sec=1.0, dispatch_id="da", phase="discuss", agy_conv_id=conv_a):
+            with cd.serial_dispatch_lock(timeout_sec=0.5, dispatch_id="db", phase="discuss", agy_conv_id=conv_b):
+                cd.write_active_turn({"dispatch_id": "da", "pid": os.getpid(), "agy_conversation_id": conv_a, "state": "reasoning"})
+                cd.write_active_turn({"dispatch_id": "db", "pid": os.getpid(), "agy_conversation_id": conv_b, "state": "responding"})
+                self.assertEqual(cd.read_live_active_turn(conv_a)["dispatch_id"], "da")
+                self.assertEqual(cd.read_live_active_turn(conv_b)["dispatch_id"], "db")
+                self.assertEqual(len(cd.list_all_live_active_turns()), 2)
+
+        cd.clear_active_turn("da", agy_conv_id=conv_a)
+        self.assertIsNone(cd.read_live_active_turn(conv_a))
+        self.assertEqual(cd.read_live_active_turn(conv_b)["dispatch_id"], "db")
+        cd.clear_active_turn("db", agy_conv_id=conv_b)
+        self.assertIsNone(cd.read_live_active_turn(conv_b))
+
+        # 2. Cross-conversation conclude / resume is rejected, while manual terminal conclude (empty env) inherits conv_a!
+        cd.append_history_record(
+            {
+                "dispatch_id": "did-conv-a",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": "01a26a00-0000-7000-8000-000000000001",
+                "root_session_id": "01a26a00-0000-7000-8000-000000000001",
+                "agy_conversation_id": conv_a,
+                "title": "[研讨] A 专属议题",
+                "title_explicit": True,
+                "prompt": "p",
+                "response": "r",
+            }
+        )
+        cross_res = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "conclude",
+                "--session",
+                "01a26a00-0000-7000-8000-000000000001",
+                "试图从会话 B 落槌会话 A 的议题",
+            ],
+            env=self._subproc_env(ANTIGRAVITY_CONVERSATION_ID=conv_b),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(cross_res.returncode, cd.EXIT_USAGE)
+        self.assertIn("another Antigravity conversation", cross_res.stderr)
+
+        inherit_res = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "conclude",
+                "--session",
+                "01a26a00-0000-7000-8000-000000000001",
+                "手动终端无环境变量落槌自动继承 conv_a",
+            ],
+            env=self._subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(inherit_res.returncode, 0, inherit_res.stderr)
+        _, recs = cd._read_history_records_locked()
+        self.assertEqual(recs[-1]["agy_conversation_id"], conv_a)
+
+        # 3. Cross-conversation `cleanup --action remove_local` is rejected!
+        cross_rm = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "cleanup",
+                "--session",
+                "01a26a00-0000-7000-8000-000000000001",
+                "--action",
+                "remove_local",
+                "--conversation",
+                conv_b,
+            ],
+            env=self._subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(cross_rm.returncode, cd.EXIT_USAGE)
+        self.assertIn("another Antigravity conversation", cross_rm.stderr)
 
 
 if __name__ == "__main__":

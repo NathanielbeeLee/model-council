@@ -13,14 +13,18 @@ const {
   buildBoardState,
   buildCleanChildEnv,
   cancelVerifiedActiveTurn,
+  conversationScopeKey,
   decideGroupLifecycleSync,
+  isValidConversationId,
   mergeActiveTurnIntoSessions,
   readActiveTurn,
   readLockMetadataSafe,
   readSessions,
   readSettings,
   resolveDataPaths,
+  resolveBoundConversationId,
   resolveLoopbackLsOrigin,
+  runSessionCleanupAction,
 } = await import('./main.mjs');
 await import('./app.js');
 const renderMarkdown = globalThis.__codexRenderMarkdown;
@@ -461,4 +465,149 @@ test('v4.2: standalone bold subheads, standalone code lines, ol start numbering,
   const olVerdict = splitVerdict('1. 第一项\n1. 第二项\n1. 第三项');
   assert.equal(olVerdict.canSplit, false);
   assert.equal(renderMarkdown(olVerdict.fullMd), '<ol><li>第一项</li><li>第二项</li><li>第三项</li></ol>');
+});
+
+test('v4.4: strict per-conversation isolation for sessions, active turns, ETags & mutation guards', async () => {
+  const convA = 'f9563369-2989-4bc1-9e21-098d8da5d245';
+  const convB = '11a7c1d4-e285-448b-9367-9af4f3c1eaab';
+  const convRemote = 'v1/prod/dev@example.com/conv_99';
+
+  assert.equal(isValidConversationId(convA), true);
+  assert.equal(isValidConversationId(convRemote), true);
+  assert.equal(isValidConversationId(''), false);
+  assert.equal(isValidConversationId('v1/../evil/leaf'), false);
+
+  const td = mkdtempSync(join(tmpdir(), 'council-board-v44-'));
+  try {
+    const paths = resolveDataPaths(td);
+    const now = Date.now() / 1000;
+    const rows = [
+      {
+        ts: now - 30,
+        dispatch_id: 'd-a1',
+        mode: 'discuss',
+        status: 'ok',
+        session_id: 'sid-a',
+        root_session_id: 'sid-a',
+        agy_conversation_id: convA,
+        title: '[研讨] 会话 A 的议题',
+        prompt: 'prompt A',
+        response: 'resp A',
+      },
+      {
+        ts: now - 20,
+        dispatch_id: 'd-b1',
+        mode: 'review',
+        status: 'ok',
+        session_id: 'sid-b',
+        root_session_id: 'sid-b',
+        agy_conversation_id: convB,
+        title: '[终审] 会话 B 的议题',
+        prompt: 'prompt B',
+        response: 'resp B',
+      },
+    ];
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+    // Conversation A also has an active in-flight turn in `.data/active/turn-<hash>.json`
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(paths.activeDir, { recursive: true });
+    const keyA = conversationScopeKey(convA);
+    writeFileSync(
+      join(paths.activeDir, `turn-${keyA}.json`),
+      JSON.stringify({
+        dispatch_id: 'd-a-live',
+        pid: process.pid,
+        mode: 'resume',
+        phase: '交锋反刍',
+        state: 'responding',
+        activity: 'GPT 正在输出…',
+        session_id: 'sid-a',
+        root_session_id: 'sid-a',
+        agy_conversation_id: convA,
+        started_at: now - 5,
+        updated_at: now - 1,
+        prompt: 'round 2 A',
+        partial_response: 'streaming A',
+      })
+    );
+
+    // 1. Conversation B sees ONLY sid-b and NO activeTurn from Conversation A!
+    const stB = buildBoardState('', paths, () => true, {
+      conversationId: convB,
+      strictConversationScope: true,
+    });
+    assert.equal(stB.sessions.length, 1);
+    assert.equal(stB.sessions[0].rootSessionId, 'sid-b');
+    assert.equal(stB.activeTurn, null, 'Conversation A live turn must never leak into Conversation B');
+    assert.equal(stB.totalTurns, 1);
+
+    // 2. Conversation A sees ONLY sid-a (with its live round merged) and zero records from B!
+    const stA = buildBoardState('', paths, () => true, {
+      conversationId: convA,
+      strictConversationScope: true,
+    });
+    assert.equal(stA.sessions.length, 1);
+    assert.equal(stA.sessions[0].rootSessionId, 'sid-a');
+    assert.equal(stA.activeTurn?.dispatchId, 'd-a-live');
+    assert.equal(stA.sessions[0].turns.length, 2);
+    assert.notEqual(stA.etag, stB.etag, 'ETags must be isolated per conversationId');
+
+    // 3. Brand-new conversation C (or missing conversationId under strict scope) sees 0 sessions!
+    const stNew = buildBoardState('', paths, () => true, {
+      conversationId: convRemote,
+      strictConversationScope: true,
+    });
+    assert.equal(stNew.sessions.length, 0);
+    assert.equal(stNew.activeTurn, null);
+
+    const stMissing = buildBoardState('', paths, () => true, {
+      conversationId: '',
+      strictConversationScope: true,
+    });
+    assert.equal(stMissing.sessions.length, 0);
+    assert.equal(stMissing.activeTurn, null);
+
+    // 4. Cross-conversation mutations are rejected!
+    const badCleanup = await runSessionCleanupAction(
+      { sessionId: 'sid-a', action: 'archive', conversationId: convB, enforceConversationScope: true },
+      'manual',
+      '1.0',
+      paths
+    );
+    assert.equal(badCleanup.ok, false);
+    assert.ok(badCleanup.error.includes('不属于当前会话'), badCleanup.error);
+
+    const badCancel = cancelVerifiedActiveTurn(
+      { dispatchId: 'd-a-live', conversationId: convB, enforceConversationScope: true },
+      paths
+    );
+    assert.equal(badCancel.ok, false);
+
+    // 5. Bound host conversation overrides/rejects mismatched request parameter, and Conv B history append keeps Conv A ETag stable!
+    assert.deepEqual(resolveBoundConversationId(convB, convA), { ok: false, conversationId: '' });
+    assert.deepEqual(resolveBoundConversationId('', convA), { ok: true, conversationId: convA });
+    assert.deepEqual(resolveBoundConversationId(convB, ''), { ok: true, conversationId: convB });
+
+    rows.push({
+      ts: now - 1,
+      dispatch_id: 'd-b2',
+      mode: 'discuss',
+      status: 'ok',
+      session_id: 'sid-b2',
+      root_session_id: 'sid-b2',
+      agy_conversation_id: convB,
+      title: '[研讨] 会话 B 新增议题',
+      prompt: 'p',
+      response: 'r',
+    });
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const stAAfterBAppend = buildBoardState(stA.etag, paths, () => true, {
+      conversationId: convA,
+      strictConversationScope: true,
+    });
+    assert.equal(stAAfterBAppend.unchanged, true, 'Appending turns in Conversation B must not invalidate Conversation A ETag');
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
 });
