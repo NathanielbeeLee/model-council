@@ -359,3 +359,38 @@ test('v3.0.0: Dual model/effort formatting, hidden lifecycle filtering, loopback
     rmSync(td, { recursive: true, force: true });
   }
 });
+
+test('v4.1: continuous round numbering, per-turn caller identity, caller label & plain-text prompt preview', () => {
+  const callerLabel = globalThis.__councilCallerLabel;
+  const promptPreview = globalThis.__councilPromptPreview;
+  assert.equal(callerLabel('Claude Opus 5.5'), 'Claude Opus 5.5');
+  assert.equal(callerLabel(''), '主模型');
+  assert.equal(callerLabel('Gemini'), '主模型', 'legacy literal fallback must not masquerade as a real model');
+
+  const preview = promptPreview('用户指示：**“最后检查一遍 `/model-council` 有没有要整改的”**\n请看截图');
+  assert.ok(!preview.includes('**') && !preview.includes('`'), preview);
+  assert.ok(preview.startsWith('最后检查一遍 /model-council'), preview);
+
+  const td = mkdtempSync(join(tmpdir(), 'council-board-v41-'));
+  try {
+    const paths = resolveDataPaths(td);
+    const now = Date.now() / 1000;
+    const rows = [
+      { ts: now - 40, dispatch_id: 'q0', mode: 'discuss', status: 'quota_exhausted', session_id: 's1', root_session_id: 's1', prompt: 'blocked', response: '' },
+      { ts: now - 30, dispatch_id: 't1', mode: 'discuss', status: 'timeout', session_id: 's1', root_session_id: 's1', caller_model: 'Gemini 4 Carbon', caller_effort: 'high', prompt: 'p1', response: 'partial', error: 'Turn exceeded timeout (150s)' },
+      { ts: now - 20, dispatch_id: 't2', mode: 'resume', status: 'ok', session_id: 's1', root_session_id: 's1', caller_model: 'Claude Opus 5.5', caller_effort: 'high', prompt: 'p2', response: 'r2' },
+      { ts: now - 10, dispatch_id: 't3', mode: 'resume', status: 'ok', session_id: 's1', root_session_id: 's1', prompt: 'p3', response: 'r3' },
+      { ts: now - 5, dispatch_id: 'q4', mode: 'resume', status: 'quota_exhausted', turn_started: true, session_id: 's1', root_session_id: 's1', prompt: 'p4', response: 'partial-before-quota' },
+    ];
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const { sessions } = readSessions(null, paths);
+    const s = sessions[0];
+    assert.deepEqual(s.turns.map((t) => t.roundNumber), [null, 1, 2, 3, 4]);
+    assert.equal(s.dialogueRounds, 4);
+    assert.equal(s.turns[1].callerModel, 'Gemini 4 Carbon');
+    assert.equal(s.turns[2].callerModel, 'Claude Opus 5.5');
+    assert.equal(s.turns[3].callerModel, '', 'rows without caller identity must not inherit a later model');
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+});

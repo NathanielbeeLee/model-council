@@ -689,8 +689,12 @@ class CodexDispatchV23Tests(unittest.TestCase):
                         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
                     elif method == "turn/start":
                         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "turn-s1"}}}), flush=True)
-                        # Simulate frozen TCP stream: emit nothing after turn/start
-                        time.sleep(10)
+                        # Frozen turn emitting only unrelated global notifications and same-thread events lacking turnId:
+                        # neither may reset the progress watchdog
+                        for _ in range(50):
+                            print(json.dumps({"jsonrpc": "2.0", "method": "account/rateLimits/updated", "params": {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 5}}}}), flush=True)
+                            print(json.dumps({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": "tid-stall", "item": {"type": "reasoning"}}}), flush=True)
+                            time.sleep(0.2)
                     elif method == "turn/interrupt":
                         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
                 """
@@ -720,6 +724,8 @@ class CodexDispatchV23Tests(unittest.TestCase):
         self.assertEqual(res.returncode, cd.EXIT_ERROR)
         self.assertIn("turn_status=timeout", res.stdout)
         self.assertIn("stalled with no events", res.stdout)
+        self.assertIn("resume_hint:", res.stdout)
+        self.assertIn("--session tid-stall", res.stdout)
         self.assertFalse(cd.ACTIVE_TURN_FILE.exists())
 
     def test_v40_one_time_legacy_data_migration_does_not_resurrect_after_delete(self) -> None:

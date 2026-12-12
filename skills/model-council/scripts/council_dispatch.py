@@ -620,7 +620,7 @@ def detect_caller_gemini_model(
         return env_model[:48], env_effort[:24]
 
     if not agy_conv_id or not UUID_LIKE_RE.match(agy_conv_id):
-        return "Gemini", env_effort[:24]
+        return "", env_effort[:24]
 
     app_data = Path(
         os.environ.get("ANTIGRAVITY_APP_DATA_DIR", str(Path.home() / ".gemini" / "antigravity"))
@@ -628,7 +628,7 @@ def detect_caller_gemini_model(
     convs_dir = (app_data / "conversations").resolve()
     db_path = (convs_dir / f"{agy_conv_id}.db").resolve()
     if not db_path.is_relative_to(convs_dir) or not db_path.is_file():
-        return "Gemini", env_effort[:24]
+        return "", env_effort[:24]
 
     try:
         uri = db_path.as_uri() + "?mode=ro"
@@ -652,7 +652,7 @@ def detect_caller_gemini_model(
                     return m_str[:48], (env_effort or e_str)[:24]
     except Exception:
         pass
-    return "Gemini", env_effort[:24]
+    return "", env_effort[:24]
 
 
 def find_codex_bin() -> str:
@@ -1029,17 +1029,20 @@ class AppServerClient:
         thread_id: str,
         turn_id: str = "",
         sandbox: str = "read-only",
-        timeout_sec: float = 300.0,
-        idle_timeout_sec: float = 180.0,
+        timeout_sec: float = 900.0,
+        idle_timeout_sec: float = 600.0,
         on_progress: Callable[[str, str, str | None], None] | None = None,
         on_heartbeat: Callable[[float, float], None] | None = None,
+        idle_warn_sec: float = 180.0,
     ) -> tuple[str, str | None, list[str]]:
         final_messages: list[str] = []
         commentary_messages: list[str] = []
         review_outputs: list[str] = []
         turn_t0 = time.monotonic()
+        # Only thread/turn-scoped item/* and turn/* events count as real progress
         last_stream_at = turn_t0
         last_hb_at = turn_t0
+        warned_idle = False
         deadline = turn_t0 + timeout_sec
 
         def current_partial_text() -> str:
@@ -1115,6 +1118,18 @@ class AppServerClient:
                     f"Codex stream stalled with no events for {idle_timeout_sec:.0f}s",
                     outputs,
                 )
+            if (
+                not warned_idle
+                and 0 < idle_warn_sec < idle_timeout_sec
+                and (now_m - last_stream_at) >= idle_warn_sec
+            ):
+                warned_idle = True
+                if on_progress:
+                    on_progress(
+                        "waiting",
+                        f"GPT 已 {int(idle_warn_sec)}s 无新进展，可能在长时间推理；如确认卡住可在面板终止",
+                        None,
+                    )
             if on_heartbeat and (now_m - last_hb_at) >= 15.0:
                 last_hb_at = now_m
                 on_heartbeat(now_m - last_stream_at, now_m - turn_t0)
@@ -1129,7 +1144,6 @@ class AppServerClient:
                 )
             if line == "":
                 continue
-            last_stream_at = time.monotonic()
             msg = json.loads(line)
             if not isinstance(msg, dict):
                 continue
@@ -1139,6 +1153,15 @@ class AppServerClient:
             if "method" not in msg:
                 continue
             self._ingest_rate_limit_notification(msg)
+            ev_method = str(msg.get("method") or "")
+            ev_params = msg.get("params") or {}
+            if (
+                ev_method.startswith(("item/", "turn/"))
+                and isinstance(ev_params, dict)
+                and matches_target(ev_params, strict_turn=True)
+            ):
+                last_stream_at = time.monotonic()
+                warned_idle = False
             done, st, err_s = process_event(msg)
             if done:
                 outputs = review_outputs or final_messages or commentary_messages
@@ -2696,9 +2719,9 @@ def dispatch_turn(
                                     eff_timeout = (
                                         float(args.timeout)
                                         if getattr(args, "timeout", None)
-                                        else (420.0 if sandbox != "read-only" else 300.0)
+                                        else (1200.0 if sandbox != "read-only" else 900.0)
                                     )
-                                    eff_idle_timeout = float(getattr(args, "idle_timeout", 180.0) or 180.0)
+                                    eff_idle_timeout = float(getattr(args, "idle_timeout", 600.0) or 600.0)
                                     status, turn_err, outputs = client.wait_for_turn(
                                         thread_id=tid,
                                         turn_id=started_turn_id,
@@ -2760,6 +2783,7 @@ def dispatch_turn(
                                         "mode": mode_label,
                                         "phase": phase,
                                         "status": "quota_exhausted",
+                                        "turn_started": bool(started_turn_id),
                                         "session_id": tid,
                                         "root_session_id": root_sid,
                                         "parent_session_id": resume_session_id if forked_from_parent else None,
@@ -2884,7 +2908,7 @@ def dispatch_turn(
                     print(f"forked_from_session: {resume_session_id}")
                 acct_disp = pre_snap.get("account_label") or f"#{pre_snap['account_fp']}"
                 print(f"account: {acct_disp} (fp={pre_snap['account_fp']}, plan={pre_snap['plan_type']})")
-                print(f"caller: {caller_model}" + (f" (effort={caller_effort})" if caller_effort else ""))
+                print(f"caller: {caller_model or 'unknown'}" + (f" (effort={caller_effort})" if caller_effort else ""))
                 print(f"workdir: {workdir}")
                 print(
                     f"model: {model} ("
@@ -2895,6 +2919,13 @@ def dispatch_turn(
                     print(f"history_archive: {HISTORY_FILE}")
                 if turn_err:
                     print(f"error: {redact(turn_err)}")
+                if not ok and tid and not args.ephemeral:
+                    print(
+                        f'resume_hint: python3 "{Path(__file__).resolve()}" resume --session {tid} '
+                        '"接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"'
+                    )
+                    if sandbox != "read-only":
+                        print("resume_note: 写入任务续接前请先核实工作区里已经完成的修改，避免重复执行。")
                 if final_text:
                     print("--- CODEX RESPONSE ---")
                     print(final_text)
@@ -3214,8 +3245,8 @@ def cmd_conclude(args: argparse.Namespace) -> int:
                 "title": title,
                 "title_explicit": bool(explicit_title),
                 "workdir": workdir,
-                "caller_model": str(meta.get("caller_model") or caller_model),
-                "caller_effort": str(meta.get("caller_effort") or caller_effort),
+                "caller_model": str(caller_model or meta.get("caller_model") or ""),
+                "caller_effort": str(caller_effort if caller_model else (meta.get("caller_effort") or "")),
                 "model": str(meta.get("model") or ""),
                 "effort": str(meta.get("effort") or ""),
                 "sandbox": "consensus",
@@ -3517,13 +3548,13 @@ def add_common_flags(p: argparse.ArgumentParser) -> None:
         "--timeout",
         type=float,
         default=None,
-        help="Max turn duration in seconds (default: 300s read-only, 420s write-mode)",
+        help="Max turn duration in seconds (default: 900s read-only, 1200s write-mode; avoid short overrides)",
     )
     p.add_argument(
         "--idle-timeout",
         type=float,
-        default=180.0,
-        help="Abort stalled turn if Codex emits 0 stream events for this many seconds (default: 180s)",
+        default=600.0,
+        help="Abort turn after this many seconds without thread-scoped progress events (default: 600s; soft warning at 180s)",
     )
     p.add_argument("--lock-timeout", type=float, default=90.0, help="Max wait for serial dispatch lock")
     p.add_argument("--with-docs-mcp", action="store_true", help="Enable context7/openaiDeveloperDocs MCPs")

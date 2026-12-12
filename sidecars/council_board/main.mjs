@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const UI_VERSION = '4.0.0';
+const UI_VERSION = '4.1.0';
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const STRIP_CHILD_ENV_KEYS = new Set([
@@ -346,7 +346,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
         title: String(t.title || '[协同] GPT 会话'),
         mode: isConclude ? 'discuss' : tMode,
         modesPresent: [],
-        callerModel: recCallerModel || 'Gemini',
+        callerModel: recCallerModel,
         callerEffort: recCallerEffort,
         model: isConclude ? '' : recModel,
         effort: isConclude ? '' : recEffort,
@@ -414,6 +414,12 @@ export function readSessions(quota, paths = resolveDataPaths()) {
         group.priorConclusion = cObj;
       }
     } else {
+      // Pre-flight quota blocks never reached GPT; quota hits after turn/start did and are numbered
+      const countsAsRound = turnStatus !== 'quota_exhausted' || t.turn_started === true;
+      if (countsAsRound) {
+        // Every actually-dispatched dialogue turn is numbered (timeouts/errors included); pre-flight quota blocks are not
+        group.dialogueRounds += 1;
+      }
       if (turnStatus === 'ok') {
         group.archived = false;
         group.hidden = false;
@@ -429,7 +435,6 @@ export function readSessions(quota, paths = resolveDataPaths()) {
         }
         group.latestValidSessionId = sid;
         group.latestValidDispatchId = String(t.dispatch_id || '');
-        group.dialogueRounds += 1;
         if (effCategory === 'discuss') {
           group.discussionRounds += 1;
         }
@@ -459,7 +464,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
       if (!group.agyConversationIds.includes(acid)) group.agyConversationIds.push(acid);
     }
 
-    if (recCallerModel && (!group.callerModel || group.callerModel === 'Gemini' || ts >= group.updatedAt)) {
+    if (recCallerModel && (!group.callerModel || ts >= group.updatedAt)) {
       group.callerModel = recCallerModel;
       group.callerEffort = recCallerEffort;
     }
@@ -485,9 +490,11 @@ export function readSessions(quota, paths = resolveDataPaths()) {
     }
     group.displaySessionId = group.latestValidSessionId || group.latestSessionId;
 
-    const roundNumber = !isConclude && turnStatus === 'ok' ? group.dialogueRounds : null;
-    const turnCallerModel = recCallerModel || group.callerModel || 'Gemini';
-    const turnCallerEffort = recCallerModel ? recCallerEffort : (recCallerEffort || group.callerEffort || '');
+    const roundNumber =
+      !isConclude && (turnStatus !== 'quota_exhausted' || t.turn_started === true) ? group.dialogueRounds : null;
+    // Each turn keeps the caller identity recorded at that time (never inherit a later model)
+    const turnCallerModel = recCallerModel;
+    const turnCallerEffort = recCallerModel ? recCallerEffort : '';
 
     group.turns.push({
       index: group.turns.length + 1,
@@ -582,7 +589,7 @@ export function readActiveTurn(
     title: String(obj.title || '[进行中] GPT 协同任务'),
     workdir: wd,
     workspaceName: wd ? basename(wd) || wd : 'idea',
-    callerModel: String(obj.caller_model || 'Gemini').trim() || 'Gemini',
+    callerModel: String(obj.caller_model || '').trim(),
     callerEffort: String(obj.caller_effort || '').trim(),
     model: String(obj.model || '').trim(),
     effort: String(obj.effort || '').trim(),
@@ -638,14 +645,8 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
   if (matchIdx !== -1) {
     const orig = sessions[matchIdx];
     const nextRound = (typeof orig.dialogueRounds === 'number' ? orig.dialogueRounds : orig.turns.length) + 1;
-    const liveCallerModel =
-      activeTurn.callerModel && activeTurn.callerModel !== 'Gemini'
-        ? activeTurn.callerModel
-        : orig.callerModel || activeTurn.callerModel || 'Gemini';
-    const liveCallerEffort =
-      activeTurn.callerModel && activeTurn.callerModel !== 'Gemini'
-        ? activeTurn.callerEffort
-        : activeTurn.callerEffort || orig.callerEffort || '';
+    const liveCallerModel = activeTurn.callerModel || '';
+    const liveCallerEffort = activeTurn.callerModel ? activeTurn.callerEffort : '';
     const liveTurn = {
       index: orig.turns.length + 1,
       dispatchId: activeTurn.dispatchId,
@@ -726,7 +727,7 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
     phase: activeTurn.phase,
     status: 'ok',
     title: activeTurn.title,
-    callerModel: activeTurn.callerModel || 'Gemini',
+    callerModel: activeTurn.callerModel || '',
     callerEffort: activeTurn.callerEffort || '',
     model: activeTurn.model || '',
     effort: activeTurn.effort || '',
@@ -761,7 +762,7 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
     title: activeTurn.title,
     mode: activeTurn.mode,
     modesPresent: [effCategory],
-    callerModel: activeTurn.callerModel || 'Gemini',
+    callerModel: activeTurn.callerModel || '',
     callerEffort: activeTurn.callerEffort || '',
     model: activeTurn.model || '',
     effort: activeTurn.effort || '',

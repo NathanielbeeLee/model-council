@@ -2,6 +2,15 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.1.0] - 2026-12-12
+
+### Changed
+- **Trustworthy round history**: every dispatched turn is numbered continuously (timeouts and errors included; pre-flight quota blocks are not), so a timed-out first round no longer makes the follow-up look like "round 1".
+- **Calm failure notes**: the red monospace error box is replaced by a one-line amber note ("本轮在 2m34s 时超时中断，以下是已收到的部分回复"), a one-click "复制续接命令" button, and the raw error folded away.
+- **Main-model aware identity**: the speaker line now shows the real model that spoke (e.g. `Claude Opus 5.5 · high`, `gpt-6.3-astra · medium`); colors mark the role (main model vs GPT), not the brand. Each turn keeps the identity recorded at that time, detection failures show "主模型" instead of a fake "Gemini", and `conclude` records the current main model.
+- **Lighter reading**: prompt previews are plain text clamped to two lines (no leaked `**` or backticks); only live, abnormal, or pending-decision sessions show a sidebar status dot; scrollbars are thin and appear on hover; the topbar truncates the email before any icon can be clipped.
+- **Progress-aware watchdog**: only thread/turn-scoped `item/*` and `turn/*` events count as progress; 180s without progress raises a soft warning, 600s aborts; turn caps relaxed to 900s (read-only) / 1200s (write). Timed-out turns print a `resume_hint` to continue the same thread.
+
 ## [4.0.0] - 2026-12-12
 
 ### Added

@@ -3,15 +3,16 @@ name: model-council
 description: >-
   ModelCouncil (模型议会): Orchestrate official direct local OpenAI Codex (`codex app-server`:
   `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna`, and any available models on
-  the user's account) alongside Antigravity Gemini (`Carbon` and `Neon`), combining Gemini's
-  user alignment & simplicity with GPT's rigorous defensive mechanisms through `/swarm`-style
-  multi-round peer debate, minimalist editorial council board, quota-saving model strategies,
-  automatic archive/delete sync, and 3-minute account-switch or Carbon/Neon fallback.
+  the user's account) alongside the active Antigravity model (Gemini Carbon / Neon, Claude, and
+  others), combining the main model's user alignment & simplicity with GPT's rigorous defensive
+  mechanisms through `/swarm`-style multi-round peer debate, minimalist editorial council board,
+  quota-saving model strategies, automatic archive/delete sync, and 3-minute account-switch or
+  main-model fallback.
 ---
 
 # ModelCouncil · 模型议会 (v4.0 · Open-Source Peer Co-Design Edition)
 
-Use this skill whenever the user starts a non-trivial task—whether from **Gemini Carbon** or **Gemini Neon**—not merely to outsource tasks to GPT, but to **co-design, cross-examine, co-implement, and verify** through active back-and-forth peer dialogue over **100% official direct `codex app-server`** (0 reverse-proxy layers).
+Use this skill whenever the user starts a non-trivial task—whichever model currently drives Antigravity (**Gemini Carbon / Neon**, **Claude**, or others; called the **main model** below)—not merely to outsource tasks to GPT, but to **co-design, cross-examine, co-implement, and verify** through active back-and-forth peer dialogue over the official local `codex app-server`.
 
 ## Entrypoints & Built-In Council Board
 
@@ -26,7 +27,7 @@ Use this skill whenever the user starts a non-trivial task—whether from **Gemi
 
 ## 1. Dual-Model Cognitive Complementarity
 
-| Dimension | **Gemini (`Carbon` / `Neon`) — 意图对齐与化繁为简** | **GPT (`Astra` / `Sol` / `Terra` / `Luna`) — 严谨机制与边界猎手** |
+| Dimension | **Main model (Gemini / Claude / …) — 意图对齐与化繁为简** | **GPT (`Astra` / `Sol` / `Terra` / `Luna`) — 严谨机制与边界猎手** |
 | :--- | :--- | :--- |
 | **Strength** | 读懂用户真实意图、产品/交互审美直觉、全局化繁为简、清晰直白归纳技术取舍 | 形式化状态机与字段契约推演、并发/锁/幂等/异常回滚盲区捕捉、严苛交叉找茬 |
 | **Blind Spot to Guard** | 对极端并发或跨文件隐式契约偶尔偏乐观（靠 GPT 防御性推演兜底） | 表达偏晦涩机械、易防御过度叠床架屋（靠 Gemini 反向质询裁剪与清晰归纳） |
@@ -139,7 +140,8 @@ python3 "$COUNCIL_PY" cleanup --session <ROOT_SID> --action archive
 
 - **Anti-Stall Execution (`NotificationTimeoutSeconds` + Idle Watchdog)**:
   - Always pass `NotificationTimeoutSeconds=90` on `run_command` when dispatching `council_dispatch.py` (`discuss`, `plan-audit`, `resume`, `run`, `review`) or external verification tools so Antigravity never sits silent indefinitely if a subprocess stalls.
-  - `council_dispatch.py` emits live 15s stderr heartbeats (`[+15s] state=...`), enforces a 180s zero-event stream idle watchdog (`--idle-timeout 180`), and handles `SIGTERM` (including from the panel's `终止` button) by cleanly calling `turn/interrupt` and releasing `dispatch.lock`.
+  - `council_dispatch.py` emits live 15s stderr heartbeats (`[+15s] state=...`), counts only thread/turn-scoped `item/*` and `turn/*` events as progress, raises a soft warning after 180s without progress, aborts after `--idle-timeout` (default 600s) without progress, and caps turns at 900s (read-only) / 1200s (write). **Do not pass short `--timeout` values** for normal work—long audits legitimately stream for several minutes. It also handles `SIGTERM` (including the panel's `终止` button) by calling `turn/interrupt` and releasing `dispatch.lock`.
+  - When a turn times out or is interrupted, the output contains `resume_hint:`; continue the same thread with `resume --session <sid> "接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"` instead of starting over. Never auto-retry write-mode turns; inspect the workspace first.
 - **Sensitive Output Redaction**: Always strip real database passwords, kubeconfigs, API keys, bearer/CSRF tokens, private keys, and unrelated public/source IPs before sending prompts, logs, or `--context-file` attachments to Codex (`council_dispatch.py` also enforces automatic secret pattern redaction and blocks protected directories like `.ssh`, `.aws`, `.kube`, `.codex`, `.git`, `.data`, and `.env*`).
 - **Maintainer Two-Way GitHub Sync (When Evolving `model-council` Itself)**:
   - When modifying this plugin itself (note: in a Git repo, use `review --path .` for full-repo review or `review --uncommitted` for uncommitted diffs), check whether maintainer auto-sync is explicitly enabled via `git -C <PLUGIN_ROOT> config --local --bool modelcouncil.autoPush` (`true`).

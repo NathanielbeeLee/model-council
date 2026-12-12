@@ -241,6 +241,25 @@
     return e ? `${m} · ${e}` : m;
   }
 
+  function callerLabel(model) {
+    const m = String(model || '').trim();
+    // Legacy rows stored the literal fallback "Gemini" when detection failed: treat as unknown
+    return !m || m === 'Gemini' ? '主模型' : m;
+  }
+
+  function stripInlineMarkdown(text) {
+    return String(text || '')
+      .replace(/`([^`]*)`/g, '$1')
+      .replace(/\*\*([^*]*)\*\*/g, '$1')
+      .replace(/\*\*|__/g, '')
+      .replace(/^\s*>+\s*/, '')
+      .replace(/^\s*(?:[-*•]|\d+\.)\s+/, '')
+      .replace(/^(?:用户(?:指示|反馈|需求|直言[^：:]{0,12})|背景|任务)\s*[：:]\s*/, '')
+      .replace(/^[“"「]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   function stripLeadVerdictPrefix(line) {
     return String(line || '')
       .replace(/^\s*[-*•]\s*/, '')
@@ -264,9 +283,16 @@
           !AUTO_SCOPE_RE.test(l)
       );
     if (lines.length === 0) return '';
-    const first = lines[0].replace(/^[-*•\d.]+\s*/, '');
-    return first.length > 96 ? `${first.slice(0, 96)}…` : first;
+    const joined = lines
+      .slice(0, 4)
+      .map(stripInlineMarkdown)
+      .filter(Boolean)
+      .join(' ');
+    return joined.length > 160 ? `${joined.slice(0, 160)}…` : joined;
   }
+
+  globalThis.__councilCallerLabel = callerLabel;
+  globalThis.__councilPromptPreview = extractPromptIntentPreview;
 
   globalThis.__codexRenderMarkdown = renderMarkdown;
   globalThis.__codexParseCleanTitle = parseCleanTitle;
@@ -292,7 +318,7 @@
   }
   syncHostTheme();
 
-  const UI_VERSION = '4.0.0';
+  const UI_VERSION = '4.1.0';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -794,15 +820,16 @@
         const rounds = typeof s.dialogueRounds === 'number' ? s.dialogueRounds : s.turns.length;
         const roundText = rounds > 0 ? `${rounds} 轮` : '准备中';
         const dot = describeSessionDotState(s);
-        const stateText = s.isLive ? '进行中' : s.activeVerdict === 'pending_user' ? '待拍板' : '';
+        // Only live / abnormal / pending-decision sessions earn a status dot; settled ones stay quiet
+        const showDot = dot.cls === 'live' || dot.cls === 'warn' || dot.cls === 'err';
         const timeText = fmtCompactAge(s.updatedAt);
-        const metaParts = [stateText, roundText, timeText].filter(Boolean).join(' · ');
+        const metaParts = [showDot ? dot.label : '', roundText, timeText].filter(Boolean).join(' · ');
 
         return `
           <button type="button" class="session-item ${active}" data-root-id="${esc(s.rootSessionId)}">
             <div class="s-title">${esc(cleanTitle)}</div>
             <div class="s-meta">
-              <span class="status-dot ${dot.cls}" aria-label="${esc(dot.label || '已完成')}" title="${esc(dot.label || '已完成')}"></span>
+              ${showDot ? `<span class="status-dot ${dot.cls}" aria-hidden="true"></span>` : ''}
               <span>${esc(metaParts)}</span>
             </div>
           </button>
@@ -822,8 +849,11 @@
   function renderCouncilBar(session, dialogueTurns) {
     const roundsCount = typeof session.dialogueRounds === 'number' ? session.dialogueRounds : dialogueTurns.length;
     const latestDialogue = dialogueTurns[dialogueTurns.length - 1] || null;
-    const geminiModel = (latestDialogue && latestDialogue.callerModel) || session.callerModel || 'Gemini';
-    const geminiEffort = (latestDialogue && latestDialogue.callerEffort) || session.callerEffort || '';
+    const geminiModel = callerLabel(latestDialogue ? latestDialogue.callerModel : session.callerModel);
+    const geminiEffort =
+      geminiModel === '主模型'
+        ? ''
+        : (latestDialogue ? latestDialogue.callerEffort : session.callerEffort) || '';
     const gptModel =
       (latestDialogue && latestDialogue.model) ||
       session.model ||
@@ -839,7 +869,7 @@
       return `
         <div class="council-bar">
           <button type="button" class="council-summary-btn" id="btn-topo-toggle" aria-expanded="false" title="点击展开双模型沟通流与轮次锚点">
-            <span class="role-pip gemini"></span>
+            <span class="role-pip caller"></span>
             <span>${esc(geminiModel)}${gemEffortHtml}</span>
             <span aria-hidden="true">⇄</span>
             <span class="role-pip gpt"></span>
@@ -865,11 +895,11 @@
       );
     }
     dialogueTurns.forEach((t, idx) => {
-      const rNum = t.roundNumber || idx + 1;
+      const rNum = t.roundNumber ? `${t.roundNumber}.` : '额度拦截 ·';
       const dur = !t.isLive && t.elapsedSec ? ` (${fmtDuration(t.elapsedSec)})` : '';
       const cls = t.isLive ? 'stage-link live' : 'stage-link';
       stepLinks.push(
-        `<button type="button" class="${cls}" data-jump-id="round-${idx + 1}">${rNum}. ${esc(t.phase || '研讨')}${esc(dur)}</button>`
+        `<button type="button" class="${cls}" data-jump-id="round-${idx + 1}">${esc(rNum)} ${esc(t.phase || '研讨')}${esc(dur)}</button>`
       );
     });
     const stepsHtml =
@@ -886,7 +916,7 @@
           </div>
           <div class="council-track">
             <div class="peer-col">
-              <div class="peer-name" title="${esc(geminiModel)}"><span class="role-pip gemini"></span>${esc(geminiModel)}</div>
+              <div class="peer-name" title="${esc(geminiModel)}"><span class="role-pip caller"></span>${esc(geminiModel)}</div>
               <div class="peer-sub">${esc(geminiEffort ? `推理强度 ${geminiEffort}` : '意图对齐 · 综合收敛')}</div>
             </div>
             <div class="flow-bridge">
@@ -1012,8 +1042,9 @@
     }
     const total = dialogueTurns.length;
     dialogueTurns.forEach((t, idx) => {
-      const rNo = t.roundNumber || idx + 1;
-      const tip = `第 ${rNo} 轮 · ${t.phase || '研讨'} (${idx + 1} / ${total})`;
+      const tip = t.roundNumber
+        ? `第 ${t.roundNumber} 轮 · ${t.phase || '研讨'} (${idx + 1} / ${total})`
+        : `额度拦截 (${idx + 1} / ${total})`;
       dots.push(
         `<button type="button" class="qnav-dot" data-jump-id="round-${idx + 1}" data-tip="${esc(tip)}" aria-label="${esc(tip)}"></button>`
       );
@@ -1191,38 +1222,45 @@
           `
           : `${refsHtml}<div class="msg-body">${renderMarkdown(t.prompt)}</div>`;
 
-        const roundTitle = t.roundNumber
-          ? `第 ${t.roundNumber} 轮`
-          : t.status === 'quota_exhausted'
-            ? '额度满额拦截'
-            : t.status === 'timeout'
-              ? '等待超时'
-              : '未完成请求';
-        const phasePart = t.phase ? ` · ${t.phase}` : '';
-        const writeNote = t.sandbox && t.sandbox !== 'read-only' ? ' · 编码写权限' : '';
+        const roundTitle = t.roundNumber ? `第 ${t.roundNumber} 轮` : '额度拦截';
+        const statusTagText =
+          t.status === 'timeout'
+            ? '已超时'
+            : t.status === 'quota_exhausted'
+              ? (t.roundNumber ? '额度已满' : '')
+              : t.status && t.status !== 'ok' && !t.isLive
+                ? '已中断'
+                : '';
+        const roundLabelHtml = `
+          <span class="round-label">
+            <strong>${esc(roundTitle)}</strong>
+            ${t.phase ? `<span class="round-phase">${esc(t.phase)}</span>` : ''}
+            ${statusTagText ? `<span class="round-tag">${esc(statusTagText)}</span>` : ''}
+            ${t.sandbox && t.sandbox !== 'read-only' ? '<span class="round-tag neutral">可写工作区</span>' : ''}
+          </span>`;
 
-        const geminiMeta = formatModelWithEffort(t.callerModel || session.callerModel, t.callerEffort, '');
-        const gptMeta = formatModelWithEffort(
-          t.model || session.model,
-          t.effort,
-          t.isLive ? '自动路由中…' : ''
-        );
+        const callerName = callerLabel(t.callerModel);
+        const callerEffort = callerName === '主模型' ? '' : t.callerEffort || '';
+        const gptName = t.model || session.model || (t.isLive ? '自动路由中…' : 'GPT');
+        const gptEffort = t.effort || '';
+        const speakerMeta = (role, name, effort) => `
+          <div class="speaker-meta">
+            <span class="speaker-name"><span class="role-pip ${role}"></span>${esc(name)}</span>
+            ${effort ? `<span class="speaker-model">${esc(effort)}</span>` : ''}
+          </div>`;
 
         if (t.isLive) {
           const partialHtml = t.partialResponse ? renderMarkdown(t.partialResponse) : '';
           return `
             <article class="round-section" id="${anchorId}" data-nav-anchor="${anchorId}">
               <div class="round-divider">
-                <span class="round-label">${esc(roundTitle + phasePart + writeNote)}</span>
+                ${roundLabelHtml}
                 <span class="num" data-live-started="${esc(t.startedAt)}">已运行 ${esc(fmtElapsed(t.startedAt))}</span>
               </div>
 
               <div class="speaker-turn">
                 <div class="speaker-line">
-                  <div class="speaker-meta">
-                    <span class="speaker-name"><span class="role-pip gemini"></span>Gemini</span>
-                    ${geminiMeta ? `<span class="speaker-model">${esc(geminiMeta)}</span>` : ''}
-                  </div>
+                  ${speakerMeta('caller', callerName, callerEffort)}
                   <button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="prompt" title="复制提问" aria-label="复制提问">${ICONS.copy}</button>
                 </div>
                 ${promptBlockHtml}
@@ -1230,10 +1268,7 @@
 
               <div class="speaker-turn">
                 <div class="speaker-line">
-                  <div class="speaker-meta">
-                    <span class="speaker-name"><span class="role-pip gpt"></span>GPT</span>
-                    ${gptMeta ? `<span class="speaker-model">${esc(gptMeta)}</span>` : ''}
-                  </div>
+                  ${speakerMeta('gpt', gptName, gptEffort)}
                 </div>
                 <div class="msg-body" data-live-partial data-len="${(t.partialResponse || '').length}">${partialHtml}</div>
                 <p class="muted" style="margin:7px 0 0;display:flex;align-items:center;gap:7px;font-size:12px">
@@ -1245,23 +1280,41 @@
           `;
         }
 
-        const errHtml = t.error ? `<div class="error-box">${esc(t.error)}</div>` : '';
+        const failed = Boolean(t.status && t.status !== 'ok');
+        const hasResponse = Boolean(String(t.response || '').trim());
+        let failNoteHtml = '';
+        if (failed) {
+          const durForNote = fmtDuration(t.elapsedSec);
+          const baseNote =
+            t.status === 'timeout'
+              ? `本轮${durForNote ? `在 ${durForNote} 时` : ''}超时中断`
+              : t.status === 'quota_exhausted'
+                ? '额度已满，本轮未能完成'
+                : '本轮异常中断';
+          const noteText = hasResponse ? `${baseNote}，以下是已收到的部分回复` : baseNote;
+          const canResume = t.status !== 'quota_exhausted' && /^[0-9a-f-]{36}$/i.test(String(t.sessionId || ''));
+          const resumeCmd = `python3 "$COUNCIL_PY" resume --session ${t.sessionId} "接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"`;
+          failNoteHtml = `
+            <div class="turn-note">
+              <span>${esc(noteText)}</span>
+              ${canResume ? `<button type="button" class="note-link" data-copy-text="${esc(resumeCmd)}">复制续接命令</button>` : ''}
+              ${t.error ? `<details class="quiet-details note-raw"><summary>原始错误</summary><code>${esc(t.error)}</code></details>` : ''}
+            </div>`;
+        }
+        const responseHtml = hasResponse || !failed ? `<div class="msg-body">${renderMarkdown(t.response)}</div>` : '';
         const durTxt = fmtDuration(t.elapsedSec);
         const timeMeta = [durTxt, fmtShortTime(t.isoTime)].filter(Boolean).join(' · ');
 
         return `
           <article class="round-section" id="${anchorId}" data-nav-anchor="${anchorId}">
             <div class="round-divider">
-              <span class="round-label">${esc(roundTitle + phasePart + writeNote)}</span>
+              ${roundLabelHtml}
               <span class="num">${esc(timeMeta)}</span>
             </div>
 
             <div class="speaker-turn">
               <div class="speaker-line">
-                <div class="speaker-meta">
-                  <span class="speaker-name"><span class="role-pip gemini"></span>Gemini</span>
-                  ${geminiMeta ? `<span class="speaker-model">${esc(geminiMeta)}</span>` : ''}
-                </div>
+                ${speakerMeta('caller', callerName, callerEffort)}
                 <button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="prompt" title="复制提问" aria-label="复制提问">${ICONS.copy}</button>
               </div>
               ${promptBlockHtml}
@@ -1269,14 +1322,11 @@
 
             <div class="speaker-turn">
               <div class="speaker-line">
-                <div class="speaker-meta">
-                  <span class="speaker-name"><span class="role-pip gpt"></span>GPT</span>
-                  ${gptMeta ? `<span class="speaker-model">${esc(gptMeta)}</span>` : ''}
-                </div>
-                <button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="response" title="复制回复" aria-label="复制回复">${ICONS.copy}</button>
+                ${speakerMeta('gpt', gptName, gptEffort)}
+                ${hasResponse ? `<button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="response" title="复制回复" aria-label="复制回复">${ICONS.copy}</button>` : ''}
               </div>
-              <div class="msg-body">${renderMarkdown(t.response)}</div>
-              ${errHtml}
+              ${failNoteHtml}
+              ${responseHtml}
             </div>
           </article>
         `;
