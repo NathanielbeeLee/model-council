@@ -394,3 +394,71 @@ test('v4.1: continuous round numbering, per-turn caller identity, caller label &
     rmSync(td, { recursive: true, force: true });
   }
 });
+
+test('v4.2: standalone bold subheads, standalone code lines, ol start numbering, pre data-lang & indentation-preserving verdict split', () => {
+  const splitVerdict = globalThis.__councilSplitVerdict;
+
+  const md = [
+    '**3. 额度拦截仍会占用导航显示编号。**',
+    '',
+    '`sidecars/council_board/app.js:896,1043`',
+    '',
+    '**修复 `a*b` 的计算逻辑**',
+    '',
+    '`**这是代码，不是标题**`',
+    '',
+    '**第一个重点** 和 **第二个重点**',
+    '',
+    '3. 第三项',
+    '',
+    '中间隔了一段说明。',
+    '',
+    '4. 第四项',
+    '',
+    '```python',
+    'if ok:',
+    '    run()',
+    '',
+    '    done()',
+    '```',
+  ].join('\n');
+
+  const html = renderMarkdown(md);
+  assert.ok(html.includes('<p class="md-subhead"><strong>3. 额度拦截仍会占用导航显示编号。</strong></p>'), html);
+  assert.ok(html.includes('<p class="md-code-line"><code>sidecars/council_board/app.js:896,1043</code></p>'), html);
+  assert.ok(html.includes('<p class="md-subhead"><strong>修复 <code>a*b</code> 的计算逻辑</strong></p>'), html);
+  assert.ok(html.includes('<p class="md-code-line"><code>**这是代码，不是标题**</code></p>'), html);
+  assert.ok(html.includes('<p><strong>第一个重点</strong> 和 <strong>第二个重点</strong></p>'), html);
+  assert.ok(html.includes('<ol start="3"><li>第三项</li></ol>'), html);
+  assert.ok(html.includes('<ol start="4"><li>第四项</li></ol>'), html);
+  assert.ok(html.includes('<pre data-lang="python"><code data-lang="python">if ok:\n    run()\n\n    done()</code></pre>'), html);
+
+  const rawVerdict = [
+    '## 核心结论',
+    '',
+    '最终结论：采用双表面对话画布与恒定 38px 吸顶导航，彻底消除滚动迷失与纯白平铺感。',
+    '',
+    '```python',
+    'if ok:',
+    '    run()',
+    '',
+    '    done()',
+    '```',
+    '- 额外补充足够长度以触发折叠依据展示，确保四空格缩进与代码块内空行一丝不差地完整保留。',
+  ].join('\n');
+
+  const sp = splitVerdict(rawVerdict);
+  assert.equal(sp.canSplit, true);
+  assert.ok(sp.leadMd.startsWith('采用双表面对话画布与恒定 38px 吸顶导航'), sp.leadMd);
+  assert.ok(sp.restMd.includes('    run()\n\n    done()'), 'Verdict restMd must preserve 4-space indentation and blank lines');
+
+  // Guard P2-1 & P2-2: negative numbers, bold markers, tables with inline-code pipes, and numbered lists
+  assert.equal(stripLeadVerdictPrefix('-5%（相对基线）'), '-5%（相对基线）');
+  assert.equal(stripLeadVerdictPrefix('**禁止上线**'), '**禁止上线**');
+  const tblVerdict = splitVerdict('## 结论\n| 指标 | 值 |\n| :--- | :--- |\n| `a|b` | -5% |');
+  assert.equal(tblVerdict.canSplit, false);
+  assert.ok(renderMarkdown(tblVerdict.fullMd).includes('<table class="md-table">'));
+  const olVerdict = splitVerdict('1. 第一项\n1. 第二项\n1. 第三项');
+  assert.equal(olVerdict.canSplit, false);
+  assert.equal(renderMarkdown(olVerdict.fullMd), '<ol><li>第一项</li><li>第二项</li><li>第三项</li></ol>');
+});

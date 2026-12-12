@@ -2,6 +2,14 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.2.0] - 2026-12-12
+
+### Changed
+- **Dual-surface peer council canvas**: redesigned the right detail pane on a soft studio canvas with distinct peer surfaces—cool indigo proposal cards (`G`/`C`/`M` monogram) for the Antigravity main model and crisp elevated response cards (`✦` monogram) for GPT Codex, plus semantic consensus decision cards (`agreed` / `compromise` / `pending_user`).
+- **Constant-height 38px speaker-aware sticky bar**: added a zero-jitter frosted-glass sticky navigation bar showing interactive round/consensus pills, the currently speaking peer as you scroll mid-document, and quick top/bottom jump buttons (replacing redundant triple navigation and adapting gracefully down to narrow `280px` containers).
+- **Renderer-level Markdown readability**: `renderMarkdown()` now promotes standalone bold lines to structured subheadings (`md-subhead`), renders standalone code/path lines as cohesive wrapping code chips (`md-code-line`), preserves interrupted `<ol start="N">` numbering, displays code-fence language labels (`pre[data-lang]`), and preserves blank lines and indentation inside consensus takeaways.
+- **Persistent disclosure & narrow-pane resilience**: `<details>` open/closed states persist across background polls and action toggles, and sidebar collapse is scoped to `>= 440px` so narrow single-column viewports never blank out.
+
 ## [4.1.0] - 2026-12-12
 
 ### Changed

@@ -7,7 +7,7 @@
 **为 Google Antigravity 打造的异构双模型对等思辨、共识共创与交叉终审插件**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.1.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.2.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#安装指南)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -32,11 +32,11 @@
 
 ## 核心特性
 
-### 1. 极简杂志阅读风「模型议会」内置双栏看板
-- **常驻左右双栏（`>= 440px` 不跳页）**：左侧两行极简议题列表，右侧纯净阅读画布（支持一键临时收起左栏）；在 `450px` 紧凑边栏下首屏即可同时读到**议题、核心共识结论与第一轮对话正文**。
-- **双端真实模型与推理强度透明呈现**：自动识别并展示每一轮双方真实使用的模型与推理强度（如 `Gemini 4 Carbon · high ⇄ gpt-6.3-astra · high` 或 `gpt-6.2-sol · medium`）。
-- **智能伸缩沟通流**：**进行中**自动展开双向细线脉冲拓扑与一键 `终止` 按钮；**已结束**自动收敛为清爽单行摘要，点击随时展开轮次轨迹与跳转锚点。
-- **零占宽悬浮定位条**：右侧内置滚动/悬停渐显的置顶 `↑`、置底 `↓` 箭头与多轮圆点快捷定位。
+### 1. 双席位对话画布与吸顶导航「模型议会」内置看板
+- **常驻左右双栏（`>= 440px` 不跳页）**：左侧两行极简议题列表（带简洁类型标签与浮起选中态），右侧微灰阅读画布区分**主模型靛蓝提案席**与 **GPT 纯白回辩席**（支持一键临时收起左栏）；在 `450px` 紧凑边栏下首屏即可同时读到**议题、语义化共识决议卡与第一轮对话正文**。
+- **双端真实模型与推理强度透明呈现**：自动识别并展示每一轮双方真实使用的模型与推理强度（如 `Claude Opus 5.5 · high` / `Gemini 4 Carbon · high ⇄ gpt-6.3-astra · high`）。
+- **智能伸缩沟通流**：**进行中**自动展开双向细线脉冲拓扑与一键 `终止` 按钮；**已结束**自动收敛为清爽单行摘要，点击随时展开通信拓扑。
+- **恒定 38px 发言人感知吸顶栏**：滚动长文时顶部毛玻璃常驻展示**轮次胶囊、当前正在阅读的发言模型徽章**以及置顶 `↑` / 置底 `↓` 直达按钮，长篇审查永不迷失上下文。
 
 ### 2. 自适应模型目录与三档省额度路由策略
 自动探测当前登录账号的 `model/list` 可用模型目录。即使账号没有 `gpt-6.3-astra`，也会自动顺延可用模型（`Astra → Sol → Terra → Luna → 账号默认模型`）。面板右上角内置策略设置（持久化至本地 `.data/settings.json`）：

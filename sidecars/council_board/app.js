@@ -76,7 +76,9 @@
     const inlineCodes = [];
     const withCodeBlocks = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
-      codeBlocks.push(`<pre><code data-lang="${esc(lang)}">${esc(code.replace(/\n$/, ''))}</code></pre>`);
+      const cleanLang = String(lang || '').trim();
+      const preLangAttr = cleanLang ? ` data-lang="${esc(cleanLang)}"` : '';
+      codeBlocks.push(`<pre${preLangAttr}><code data-lang="${esc(cleanLang)}">${esc(code.replace(/\n$/, ''))}</code></pre>`);
       return `\u0000CODEBLOCK_${idx}\u0000`;
     });
 
@@ -179,14 +181,15 @@
         continue;
       }
 
-      const mOl = line.match(/^\s*\d+\.\s+(.+)$/);
+      const mOl = line.match(/^\s*(\d{1,9})\.\s+(.+)$/);
       if (mOl) {
         if (listTag !== 'ol') {
           closeList();
-          html.push('<ol>');
+          const startNum = Number(mOl[1]);
+          html.push(startNum > 1 ? `<ol start="${startNum}">` : '<ol>');
           listTag = 'ol';
         }
-        const tok = tokenizeInlineCode(mOl[1], inlineCodes);
+        const tok = tokenizeInlineCode(mOl[2], inlineCodes);
         html.push(`<li>${formatTokenizedInline(tok, inlineCodes)}</li>`);
         continue;
       }
@@ -205,7 +208,11 @@
 
       closeList();
       const tok = tokenizeInlineCode(line, inlineCodes);
-      html.push(`<p>${formatTokenizedInline(tok, inlineCodes)}</p>`);
+      const probe = tok.trim();
+      const isSubhead = trimmed.length <= 96 && /^\*\*[^*\n]+\*\*$/.test(probe);
+      const isCodeLine = /^\u0000INLINECODE_\d+\u0000$/.test(probe);
+      const pCls = isSubhead ? ' class="md-subhead"' : isCodeLine ? ' class="md-code-line"' : '';
+      html.push(`<p${pCls}>${formatTokenizedInline(tok, inlineCodes)}</p>`);
     }
     closeList();
     flushQuote();
@@ -234,6 +241,13 @@
     return { cleanTitle, category };
   }
 
+  function shortCategoryLabel(mode) {
+    if (mode === 'review') return '终审';
+    if (mode === 'run') return '编码';
+    if (mode === 'plan-audit') return '压测';
+    return '研讨';
+  }
+
   function formatModelWithEffort(modelName, effort, fallbackLabel = '') {
     const m = String(modelName || '').trim() || String(fallbackLabel || '').trim();
     const e = String(effort || '').trim();
@@ -243,8 +257,16 @@
 
   function callerLabel(model) {
     const m = String(model || '').trim();
-    // Legacy rows stored the literal fallback "Gemini" when detection failed: treat as unknown
     return !m || m === 'Gemini' ? '主模型' : m;
+  }
+
+  function peerMonogram(role, modelName) {
+    if (role === 'gpt') return '✦';
+    if (role === 'verdict') return '✓';
+    const m = String(modelName || '');
+    if (/claude/i.test(m)) return 'C';
+    if (/gemini|carbon|neon/i.test(m)) return 'G';
+    return 'M';
   }
 
   function stripInlineMarkdown(text) {
@@ -262,10 +284,53 @@
 
   function stripLeadVerdictPrefix(line) {
     return String(line || '')
-      .replace(/^\s*[-*•]\s*/, '')
+      .replace(/^\s*[-*•]\s+/, '')
       .replace(/^\*\*(?:最终(?:落地)?结论|核心结论|审美会诊共识[^*]*)\*\*\s*[:：]\s*/, '')
       .replace(/^(?:最终(?:落地)?结论|核心结论)\s*[:：]\s*/, '')
       .trim();
+  }
+
+  const STRUCTURAL_HEADING_RE = /^#{1,4}\s*(?:核心结论|最终(?:落地)?结论|共识结论|总结|结论)\s*[:：]?\s*$/;
+
+  function splitVerdictLeadAndRest(rawText) {
+    const src = String(rawText ?? '');
+    if (!src.trim()) {
+      return { canSplit: false, leadMd: '', restMd: '', fullMd: '' };
+    }
+    const origLines = src.split('\n');
+    let leadIdx = -1;
+    for (let i = 0; i < origLines.length; i++) {
+      const t = origLines[i].trim();
+      if (!t) continue;
+      if (STRUCTURAL_HEADING_RE.test(t)) continue;
+      leadIdx = i;
+      break;
+    }
+    if (leadIdx < 0) {
+      return { canSplit: false, leadMd: '', restMd: '', fullMd: src };
+    }
+    const leadTrim = origLines[leadIdx].trim();
+    const nextTrim = leadIdx + 1 < origLines.length ? origLines[leadIdx + 1].trim() : '';
+    const isCodeFence = leadTrim.startsWith('```');
+    const isNumberedList = /^\d{1,9}\.\s+/.test(leadTrim);
+    const tokLead = tokenizeInlineCode(leadTrim, []);
+    const headCells = leadTrim.includes('|') ? splitTableCells(tokLead) : null;
+    const isTableStart = Boolean(headCells && parseTableAlignments(nextTrim, headCells.length));
+    if (isCodeFence || isTableStart || isNumberedList) {
+      return { canSplit: false, leadMd: '', restMd: '', fullMd: origLines.slice(leadIdx).join('\n') };
+    }
+    const withoutHashes = leadTrim.replace(/^#{1,4}\s+/, '');
+    const cleanLead = stripLeadVerdictPrefix(withoutHashes) || withoutHashes;
+    const tailExact = origLines.slice(leadIdx + 1).join('\n');
+    const restRaw = tailExact.replace(/^\n+/, '');
+    const preservedLines = [cleanLead, ...origLines.slice(leadIdx + 1)];
+    const canSplit = Boolean(restRaw.trim()) && src.length > 120;
+    return {
+      canSplit,
+      leadMd: cleanLead,
+      restMd: restRaw,
+      fullMd: preservedLines.join('\n'),
+    };
   }
 
   function extractPromptIntentPreview(promptText) {
@@ -293,6 +358,7 @@
 
   globalThis.__councilCallerLabel = callerLabel;
   globalThis.__councilPromptPreview = extractPromptIntentPreview;
+  globalThis.__councilSplitVerdict = splitVerdictLeadAndRest;
 
   globalThis.__codexRenderMarkdown = renderMarkdown;
   globalThis.__codexParseCleanTitle = parseCleanTitle;
@@ -318,7 +384,7 @@
   }
   syncHostTheme();
 
-  const UI_VERSION = '4.1.0';
+  const UI_VERSION = '4.2.0';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -340,6 +406,7 @@
     settingsDrawerOpen: false,
     sidebarCollapsed: false,
     topologyOverrideByRoot: {},
+    openDetailsKeys: new Set(),
     techInfoOpen: false,
     menuOpen: false,
     pendingConfirm: null,
@@ -360,6 +427,7 @@
     activeSig: '',
     listSig: '',
     detailSig: '',
+    stickySpeakerSig: '',
   };
 
   const els = {
@@ -405,10 +473,6 @@
     btnBack: document.getElementById('btn-back'),
     actionConfirmSlot: document.getElementById('action-confirm-slot'),
     detailHistory: document.getElementById('detail-history'),
-    quickNavRail: document.getElementById('quick-nav-rail'),
-    qnavTop: document.getElementById('qnav-top'),
-    qnavDots: document.getElementById('qnav-dots'),
-    qnavBottom: document.getElementById('qnav-bottom'),
   };
 
   function fmtCompactAge(epochSec) {
@@ -798,10 +862,14 @@
         s.rootSessionId,
         s.updatedAt,
         s.turns.length,
-        s.activeVerdict,
-        s.status,
+        s.dialogueRounds,
         s.isLive,
+        s.liveActivity,
+        s.activeVerdict,
+        s.lastExecStatus,
         s.archived,
+        s.status,
+        s.title,
       ]),
     ]);
     if (!force && sig === state.listSig) return;
@@ -809,7 +877,7 @@
 
     if (list.length === 0) {
       els.sessionList.innerHTML =
-        '<div class="empty-state"><p class="empty-title">暂无匹配议题</p><p class="empty-sub">切换筛选或发起新的双模型讨论。</p></div>';
+        '<div class="empty-state" style="padding:26px 8px"><p class="empty-sub">无匹配议题</p></div>';
       return;
     }
 
@@ -820,13 +888,13 @@
         const rounds = typeof s.dialogueRounds === 'number' ? s.dialogueRounds : s.turns.length;
         const roundText = rounds > 0 ? `${rounds} 轮` : '准备中';
         const dot = describeSessionDotState(s);
-        // Only live / abnormal / pending-decision sessions earn a status dot; settled ones stay quiet
         const showDot = dot.cls === 'live' || dot.cls === 'warn' || dot.cls === 'err';
+        const shortCat = shortCategoryLabel(s.mode);
         const timeText = fmtCompactAge(s.updatedAt);
-        const metaParts = [showDot ? dot.label : '', roundText, timeText].filter(Boolean).join(' · ');
+        const metaParts = [showDot ? dot.label : shortCat, roundText, timeText].filter(Boolean).join(' · ');
 
         return `
-          <button type="button" class="session-item ${active}" data-root-id="${esc(s.rootSessionId)}">
+          <button type="button" class="session-item ${active}" data-root-id="${esc(s.rootSessionId)}" title="${esc(cleanTitle)}">
             <div class="s-title">${esc(cleanTitle)}</div>
             <div class="s-meta">
               ${showDot ? `<span class="status-dot ${dot.cls}" aria-hidden="true"></span>` : ''}
@@ -868,13 +936,13 @@
       const durPart = totalDur ? ` · ${esc(totalDur)}` : '';
       return `
         <div class="council-bar">
-          <button type="button" class="council-summary-btn" id="btn-topo-toggle" aria-expanded="false" title="点击展开双模型沟通流与轮次锚点">
+          <button type="button" class="council-summary-btn" id="btn-topo-toggle" aria-expanded="false" title="点击展开双模型实时通信拓扑">
             <span class="role-pip caller"></span>
-            <span>${esc(geminiModel)}${gemEffortHtml}</span>
-            <span aria-hidden="true">⇄</span>
+            <span class="cs-model">${esc(geminiModel)}${gemEffortHtml}</span>
+            <span class="cs-fixed" aria-hidden="true">⇄</span>
             <span class="role-pip gpt"></span>
-            <span>${esc(gptModel)}${gptEffortHtml}</span>
-            <span>· ${roundsCount} 轮${durPart}</span>
+            <span class="cs-model">${esc(gptModel)}${gptEffortHtml}</span>
+            <span class="cs-fixed">· ${roundsCount} 轮${durPart}</span>
             ${ICONS.chevDown}
           </button>
         </div>
@@ -885,27 +953,7 @@
     const isForwardLive = Boolean(session.isLive && !isResponding);
     const headCaption = session.isLive
       ? `${latestDialogue ? latestDialogue.phase : '议会进行中'} · 第 ${roundsCount} 轮`
-      : `议会沟通拓扑 · ${roundsCount} 轮${totalDur ? ` (${totalDur})` : ''}`;
-
-    const hasHero = Boolean((session.isLive && session.liveReopeningDebate) || session.activeConclusion);
-    const stepLinks = [];
-    if (hasHero) {
-      stepLinks.push(
-        `<button type="button" class="stage-link" data-jump-id="result-hero-anchor">结论</button>`
-      );
-    }
-    dialogueTurns.forEach((t, idx) => {
-      const rNum = t.roundNumber ? `${t.roundNumber}.` : '额度拦截 ·';
-      const dur = !t.isLive && t.elapsedSec ? ` (${fmtDuration(t.elapsedSec)})` : '';
-      const cls = t.isLive ? 'stage-link live' : 'stage-link';
-      stepLinks.push(
-        `<button type="button" class="${cls}" data-jump-id="round-${idx + 1}">${esc(rNum)} ${esc(t.phase || '研讨')}${esc(dur)}</button>`
-      );
-    });
-    const stepsHtml =
-      stepLinks.length >= 2
-        ? `<div class="stage-steps">${stepLinks.join('<span class="stage-sep">→</span>')}</div>`
-        : '';
+      : `议会通信拓扑 · 共 ${roundsCount} 轮${totalDur ? ` · 总耗时 ${totalDur}` : ''}`;
 
     return `
       <div class="council-bar">
@@ -934,23 +982,154 @@
               <div class="peer-sub">${esc(gptEffort ? `推理强度 ${gptEffort}` : '边界压测 · 严谨核查')}</div>
             </div>
           </div>
-          ${stepsHtml}
         </div>
       </div>
     `;
   }
 
+  function describeVerdictMeta(session) {
+    if (session.isLive && session.liveReopeningDebate) {
+      return {
+        hasHero: true,
+        pillFull: '讨论中',
+        pillShort: '讨论',
+        pillCls: 'is-verdict',
+        speakerText: '新一轮讨论',
+        speakerShort: '讨论中',
+        speakerCls: 'role-verdict',
+        mono: '●',
+      };
+    }
+    const c = session.activeConclusion;
+    if (!c) {
+      return { hasHero: false };
+    }
+    if (c.verdict === 'pending_user') {
+      return {
+        hasHero: true,
+        pillFull: '待拍板',
+        pillShort: '待决',
+        pillCls: 'is-verdict is-pending',
+        speakerText: '待你拍板',
+        speakerShort: '待拍板',
+        speakerCls: 'role-verdict is-pending',
+        mono: '?',
+      };
+    }
+    if (c.verdict === 'compromise') {
+      return {
+        hasHero: true,
+        pillFull: '折中共识',
+        pillShort: '折中',
+        pillCls: 'is-verdict is-compromise',
+        speakerText: '折中共识',
+        speakerShort: '折中',
+        speakerCls: 'role-verdict',
+        mono: '✓',
+      };
+    }
+    return {
+      hasHero: true,
+      pillFull: '✓ 共识',
+      pillShort: '共识',
+      pillCls: 'is-verdict',
+      speakerText: '议会共识',
+      speakerShort: '共识',
+      speakerCls: 'role-verdict',
+      mono: '✓',
+    };
+  }
+
+  function renderStickyContextBar(session, dialogueTurns, cleanTitle, category) {
+    if (dialogueTurns.length === 0 && !session.activeConclusion) {
+      return '';
+    }
+    const vMeta = describeVerdictMeta(session);
+    const navItems = [];
+    if (vMeta.hasHero) {
+      navItems.push({
+        id: 'result-hero-anchor',
+        full: vMeta.pillFull,
+        short: vMeta.pillShort,
+        cls: vMeta.pillCls,
+      });
+    }
+    const showPhaseInPill = dialogueTurns.length <= 3;
+    dialogueTurns.forEach((t, idx) => {
+      const full = t.roundNumber
+        ? showPhaseInPill && t.phase
+          ? `第 ${t.roundNumber} 轮 · ${t.phase}`
+          : `第 ${t.roundNumber} 轮`
+        : '额度拦截';
+      const short = t.roundNumber ? `第 ${t.roundNumber} 轮` : '拦截';
+      navItems.push({
+        id: `round-${idx + 1}`,
+        full,
+        short,
+        cls: t.isLive ? 'is-live' : '',
+      });
+    });
+
+    const forceTopicCls = state.sidebarCollapsed || window.innerWidth < 440 ? 'force-topic' : '';
+    let navInnerHtml = '';
+    if (navItems.length >= 2) {
+      navInnerHtml = navItems
+        .map(
+          (item, i) => `
+          <button type="button" class="nav-pill ${item.cls} ${i === 0 ? 'active' : ''}" data-jump-id="${esc(item.id)}"${i === 0 ? ' aria-current="location"' : ''}>
+            <span class="pill-full">${esc(item.full)}</span>
+            <span class="pill-short">${esc(item.short)}</span>
+          </button>`
+        )
+        .join('');
+    } else {
+      const onlyTurn = dialogueTurns[0];
+      const staticLabel = onlyTurn
+        ? onlyTurn.roundNumber
+          ? `第 ${onlyTurn.roundNumber} 轮 · ${onlyTurn.phase || category}`
+          : '额度拦截'
+        : category;
+      navInnerHtml = `<span class="sticky-static-round">${esc(staticLabel)}</span>`;
+    }
+
+    const firstTurn = dialogueTurns[0] || null;
+    const initCaller = firstTurn ? callerLabel(firstTurn.callerModel) : '主模型';
+    const initMono = peerMonogram('caller', initCaller);
+    const initHideCls = vMeta.hasHero ? 'hidden' : '';
+
+    return `
+      <div class="sticky-sentinel" id="sticky-sentinel" aria-hidden="true"></div>
+      <nav class="sticky-context-bar" id="sticky-context-bar" aria-label="议会轮次与发言导航" title="${esc(cleanTitle)}">
+        <div class="sticky-left">
+          <span class="sticky-topic ${forceTopicCls}" id="sticky-topic">${esc(cleanTitle)}</span>
+          <div class="sticky-pills" id="sticky-pills">${navInnerHtml}</div>
+        </div>
+        <div class="sticky-right">
+          <span class="sticky-speaker role-caller ${initHideCls}" id="sticky-speaker">
+            <span class="peer-avatar sm caller" id="sticky-sp-avatar" aria-hidden="true">${esc(initMono)}</span>
+            <span class="sp-full" id="sticky-sp-full">${esc(initCaller)}</span>
+            <span class="sp-short" id="sticky-sp-short">主模型</span>
+          </span>
+          <button type="button" class="sticky-jump-btn at-edge" id="btn-jump-top" data-scroll-edge="top" title="回到顶部" aria-label="回到顶部">${ICONS.chevUp}</button>
+          <button type="button" class="sticky-jump-btn" id="btn-jump-bottom" data-scroll-edge="bottom" title="直达底部" aria-label="直达底部">${ICONS.chevDown}</button>
+        </div>
+      </nav>
+    `;
+  }
+
   function renderResultCallout(session) {
     if (session.isLive && session.liveReopeningDebate) {
+      const priorKey = `prior-verdict:${session.rootSessionId}`;
+      const priorOpen = state.openDetailsKeys.has(priorKey) ? ' open' : '';
       const priorNote = session.priorConclusion
-        ? `<details class="quiet-details" style="margin-top:6px"><summary>查看上一版结论</summary><div class="verdict-body" style="margin-top:5px">${renderMarkdown(session.priorConclusion.text)}</div></details>`
+        ? `<details class="quiet-details verdict-details" data-detail-key="${esc(priorKey)}"${priorOpen}><summary>查看上一版结论</summary><div class="msg-body" style="margin-top:6px">${renderMarkdown(session.priorConclusion.text)}</div></details>`
         : '';
       return `
         <section class="verdict-callout live" id="result-hero-anchor" data-nav-anchor="result-hero-anchor">
           <div class="verdict-head">
-            <span class="verdict-label"><span class="live-pulse"></span> 新一轮交锋进行中</span>
+            <span class="verdict-label"><span class="live-pulse"></span><span>新一轮交锋进行中</span></span>
           </div>
-          <div class="verdict-body"><p>双方正在结合最新反馈补充论据与边界核验。</p>${priorNote}</div>
+          <div class="verdict-body msg-body"><p>双方正在结合最新反馈补充论据与边界核验。</p>${priorNote}</div>
         </section>
       `;
     }
@@ -966,34 +1145,31 @@
         : session.isLive && session.liveExecutingCode
           ? ' · 正在按共识编码'
           : '';
-    const cls = isPending ? 'verdict-callout pending' : 'verdict-callout';
+    const cls = isPending
+      ? 'verdict-callout pending'
+      : isCompromise
+        ? 'verdict-callout compromise'
+        : 'verdict-callout';
     const badgeText = isPending
       ? '待你拍板决定'
       : isCompromise
         ? `已达成折中方案${execNote}`
         : `已达成共识${execNote}`;
 
-    const rawLines = String(c.text || '')
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-
+    const parts = splitVerdictLeadAndRest(c.text);
+    const detKey = `verdict:${session.rootSessionId}`;
+    const detOpen = state.openDetailsKeys.has(detKey) ? ' open' : '';
     let bodyHtml = '';
-    if (rawLines.length > 0) {
-      const cleanLead = stripLeadVerdictPrefix(rawLines[0]) || rawLines[0];
-      if (!isPending && rawLines.length >= 2 && c.text.length > 120) {
-        const restMd = rawLines.slice(1).join('\n');
-        bodyHtml = `
-          ${renderMarkdown(cleanLead)}
-          <details class="quiet-details" style="margin-top:5px">
-            <summary>查看技术依据与取舍</summary>
-            <div style="margin-top:6px">${renderMarkdown(restMd)}</div>
-          </details>
-        `;
-      } else {
-        const cleanedAll = [cleanLead, ...rawLines.slice(1)].join('\n');
-        bodyHtml = renderMarkdown(cleanedAll);
-      }
+    if (!isPending && parts.canSplit) {
+      bodyHtml = `
+        <div class="verdict-lead msg-body">${renderMarkdown(parts.leadMd)}</div>
+        <details class="quiet-details verdict-details" data-detail-key="${esc(detKey)}"${detOpen}>
+          <summary>查看技术依据与取舍</summary>
+          <div class="msg-body" style="margin-top:7px">${renderMarkdown(parts.restMd)}</div>
+        </details>
+      `;
+    } else {
+      bodyHtml = `<div class="msg-body">${renderMarkdown(parts.fullMd)}</div>`;
     }
 
     return `
@@ -1025,75 +1201,156 @@
     `;
   }
 
-  function syncQuickNavRail(session, dialogueTurns) {
-    if (!session || dialogueTurns.length === 0) {
-      els.quickNavRail.classList.add('hidden');
-      els.qnavDots.innerHTML = '';
-      return;
-    }
-    els.quickNavRail.classList.remove('hidden');
+  let scrollRafPending = false;
+  let lastUserPillScrollAt = 0;
+  let pinnedJumpId = '';
+  let pinnedJumpUntil = 0;
 
-    const dots = [];
-    const hasHero = Boolean((session.isLive && session.liveReopeningDebate) || session.activeConclusion);
-    if (hasHero) {
-      dots.push(
-        `<button type="button" class="qnav-dot is-conclusion" data-jump-id="result-hero-anchor" data-tip="核心结论" aria-label="定位到核心结论"></button>`
-      );
-    }
-    const total = dialogueTurns.length;
-    dialogueTurns.forEach((t, idx) => {
-      const tip = t.roundNumber
-        ? `第 ${t.roundNumber} 轮 · ${t.phase || '研讨'} (${idx + 1} / ${total})`
-        : `额度拦截 (${idx + 1} / ${total})`;
-      dots.push(
-        `<button type="button" class="qnav-dot" data-jump-id="round-${idx + 1}" data-tip="${esc(tip)}" aria-label="${esc(tip)}"></button>`
-      );
+  function scheduleStickySync() {
+    if (scrollRafPending) return;
+    scrollRafPending = true;
+    window.requestAnimationFrame(() => {
+      scrollRafPending = false;
+      syncStickyContextState();
     });
-    els.qnavDots.innerHTML = dots.join('');
-    updateQuickNavScrollState();
   }
 
-  let scrollRafPending = false;
-  let scrollHideTimer = null;
+  function syncStickyContextState() {
+    if (!els.detailPane) return;
+    const stickyBar = document.getElementById('sticky-context-bar');
+    if (!stickyBar) return;
 
-  function updateQuickNavScrollState() {
-    if (!els.detailPane || els.quickNavRail.classList.contains('hidden')) return;
     const scTop = els.detailPane.scrollTop;
     const maxScroll = Math.max(0, els.detailPane.scrollHeight - els.detailPane.clientHeight);
-    els.qnavTop.classList.toggle('at-edge', scTop <= 10);
-    els.qnavBottom.classList.toggle('at-edge', maxScroll <= 10 || scTop >= maxScroll - 12);
+    const paneRect = els.detailPane.getBoundingClientRect();
+
+    const sentinel = document.getElementById('sticky-sentinel');
+    const isStuck = sentinel ? sentinel.getBoundingClientRect().top < paneRect.top + 1 : scTop > 48;
+    stickyBar.classList.toggle('is-stuck', isStuck);
+
+    const topicEl = document.getElementById('sticky-topic');
+    if (topicEl) {
+      topicEl.classList.toggle('force-topic', Boolean(state.sidebarCollapsed || window.innerWidth < 440));
+    }
+
+    const btnTop = document.getElementById('btn-jump-top');
+    const btnBottom = document.getElementById('btn-jump-bottom');
+    if (btnTop) btnTop.classList.toggle('at-edge', scTop <= 10);
+    if (btnBottom) btnBottom.classList.toggle('at-edge', maxScroll <= 10 || scTop >= maxScroll - 12);
 
     const anchors = Array.from(els.detailHistory.querySelectorAll('[data-nav-anchor]'));
     if (anchors.length === 0) return;
 
-    const paneRect = els.detailPane.getBoundingClientRect();
-    const probeLine = paneRect.top + Math.min(125, paneRect.height * 0.28);
-    let activeId = anchors[0].getAttribute('data-nav-anchor');
-    for (const a of anchors) {
-      const r = a.getBoundingClientRect();
-      if (r.top <= probeLine) {
-        activeId = a.getAttribute('data-nav-anchor');
-      } else {
-        break;
+    const barHeight = stickyBar.getBoundingClientRect().height || 38;
+    const probeLine = paneRect.top + barHeight + 16;
+    const atBottom = maxScroll > 20 && scTop >= maxScroll - 12;
+    const jumpPinned = Boolean(pinnedJumpId && Date.now() < pinnedJumpUntil);
+
+    let activeAnchorEl = anchors[0];
+    if (jumpPinned) {
+      const pinnedEl = anchors.find((a) => a.getAttribute('data-nav-anchor') === pinnedJumpId);
+      if (pinnedEl) activeAnchorEl = pinnedEl;
+    } else {
+      for (const a of anchors) {
+        if (a.getBoundingClientRect().top <= probeLine) {
+          activeAnchorEl = a;
+        } else {
+          break;
+        }
+      }
+      const lastAnchor = anchors[anchors.length - 1];
+      if (atBottom && lastAnchor.getBoundingClientRect().top <= paneRect.top + paneRect.height * 0.55) {
+        activeAnchorEl = lastAnchor;
       }
     }
-    if (maxScroll > 20 && scTop >= maxScroll - 12) {
-      activeId = anchors[anchors.length - 1].getAttribute('data-nav-anchor');
+    const activeId = activeAnchorEl.getAttribute('data-nav-anchor') || '';
+
+    const pillsEl = document.getElementById('sticky-pills');
+    if (pillsEl) {
+      let activePill = null;
+      for (const pill of pillsEl.querySelectorAll('.nav-pill')) {
+        const match = pill.getAttribute('data-jump-id') === activeId;
+        pill.classList.toggle('active', match);
+        if (match) {
+          pill.setAttribute('aria-current', 'location');
+          activePill = pill;
+        } else {
+          pill.removeAttribute('aria-current');
+        }
+      }
+      if (activePill && Date.now() - lastUserPillScrollAt > 1200) {
+        const pLeft = activePill.offsetLeft - pillsEl.offsetLeft;
+        const pRight = pLeft + activePill.offsetWidth;
+        if (pLeft < pillsEl.scrollLeft + 6) {
+          pillsEl.scrollTo({ left: Math.max(0, pLeft - 10), behavior: 'smooth' });
+        } else if (pRight > pillsEl.scrollLeft + pillsEl.clientWidth - 6) {
+          pillsEl.scrollTo({ left: pRight - pillsEl.clientWidth + 10, behavior: 'smooth' });
+        }
+      }
     }
 
-    for (const dot of els.qnavDots.querySelectorAll('.qnav-dot')) {
-      dot.classList.toggle('active', dot.getAttribute('data-jump-id') === activeId);
+    // Scoped speaker detection within activeAnchorEl so round jumps never leak the previous round's speaker
+    const spChip = document.getElementById('sticky-speaker');
+    const spAvatar = document.getElementById('sticky-sp-avatar');
+    const spFull = document.getElementById('sticky-sp-full');
+    const spShort = document.getElementById('sticky-sp-short');
+    if (!spChip || !spAvatar || !spFull || !spShort) return;
+
+    let nextRoleCls = 'role-caller';
+    let nextAvatarCls = 'caller';
+    let nextMono = 'M';
+    let nextFull = '主模型';
+    let nextShort = '主模型';
+
+    if (activeId === 'result-hero-anchor') {
+      const spSig = 'hidden-on-verdict';
+      if (spSig !== state.stickySpeakerSig) {
+        state.stickySpeakerSig = spSig;
+        spChip.classList.add('hidden');
+      }
+      return;
+    }
+
+    const speakers = Array.from(activeAnchorEl.querySelectorAll('.speaker-turn[data-speaker-role]'));
+    if (speakers.length > 0) {
+      let activeSp = speakers[0];
+      const speakerProbe = !jumpPinned && atBottom ? paneRect.top + paneRect.height * 0.55 : probeLine;
+      for (const sp of speakers) {
+        if (sp.getBoundingClientRect().top > speakerProbe) break;
+        activeSp = sp;
+      }
+      const role = activeSp.getAttribute('data-speaker-role') || 'caller';
+      nextRoleCls = role === 'gpt' ? 'role-gpt' : 'role-caller';
+      nextAvatarCls = role === 'gpt' ? 'gpt' : 'caller';
+      nextMono = activeSp.getAttribute('data-speaker-mono') || (role === 'gpt' ? '✦' : 'M');
+      nextFull = activeSp.getAttribute('data-speaker-name') || (role === 'gpt' ? 'GPT' : '主模型');
+      nextShort = activeSp.getAttribute('data-speaker-short') || (role === 'gpt' ? 'GPT' : '主模型');
+    }
+
+    const spSig = `${nextRoleCls}|${nextMono}|${nextFull}|${nextShort}`;
+    if (spSig !== state.stickySpeakerSig) {
+      state.stickySpeakerSig = spSig;
+      spChip.className = `sticky-speaker ${nextRoleCls}`;
+      spAvatar.className = `peer-avatar sm ${nextAvatarCls}`;
+      spAvatar.textContent = nextMono;
+      spFull.textContent = nextFull;
+      spShort.textContent = nextShort;
     }
   }
 
   function jumpToDetailAnchor(anchorId) {
-    if (!anchorId) return;
+    if (!anchorId || !els.detailPane) return;
     const target = document.getElementById(anchorId);
-    if (!target || !els.detailPane) return;
+    if (!target) return;
+    pinnedJumpId = anchorId;
+    pinnedJumpUntil = Date.now() + 850;
+    const stickyBar = document.getElementById('sticky-context-bar');
+    const barHeight = stickyBar ? stickyBar.getBoundingClientRect().height : 0;
     const paneRect = els.detailPane.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
-    const nextTop = Math.max(0, els.detailPane.scrollTop + (targetRect.top - paneRect.top) - 10);
+    const nextTop = Math.max(0, els.detailPane.scrollTop + (targetRect.top - paneRect.top) - barHeight - 8);
     els.detailPane.scrollTo({ top: nextTop, behavior: 'smooth' });
+    scheduleStickySync();
   }
 
   function renderDetail(force = false) {
@@ -1136,17 +1393,18 @@
           if (livePartEl.getAttribute('data-len') !== nextLen) {
             livePartEl.setAttribute('data-len', nextLen);
             livePartEl.innerHTML = liveTurn.partialResponse ? renderMarkdown(liveTurn.partialResponse) : '';
+            scheduleStickySync();
           }
         }
       }
       return;
     }
     state.detailSig = structureSig;
+    state.stickySpeakerSig = '';
 
     if (!session) {
       els.detailHistory.innerHTML =
         '<div class="empty-state"><p class="empty-title">暂无选中的议题</p><p class="empty-sub">从左侧选择一条讨论，即可查看核心结论与双方推演过程。</p></div>';
-      syncQuickNavRail(null, []);
       return;
     }
 
@@ -1196,6 +1454,10 @@
       .map((t, dIdx) => {
         const origIdx = session.turns.indexOf(t);
         const anchorId = `round-${dIdx + 1}`;
+        const turnKeyBase = t.dispatchId || `${session.rootSessionId}:${origIdx}`;
+        const promptDetKey = `prompt:${turnKeyBase}`;
+        const promptOpen = state.openDetailsKeys.has(promptDetKey) ? ' open' : '';
+
         const promptLines = t.prompt.split('\n').length;
         const collapsePrompt = t.prompt.length > 220 || promptLines > 5;
         const intentPreview = collapsePrompt ? extractPromptIntentPreview(t.prompt) : '';
@@ -1215,9 +1477,9 @@
           ? `
             ${intentPreview ? `<p class="intent-preview">${esc(intentPreview)}</p>` : ''}
             ${refsHtml}
-            <details class="quiet-details">
+            <details class="quiet-details prompt-details" data-detail-key="${esc(promptDetKey)}"${promptOpen}>
               <summary>展开完整提问（${t.prompt.length} 字）</summary>
-              <div class="msg-body" style="margin-top:7px">${renderMarkdown(t.prompt)}</div>
+              <div class="msg-body">${renderMarkdown(t.prompt)}</div>
             </details>
           `
           : `${refsHtml}<div class="msg-body">${renderMarkdown(t.prompt)}</div>`;
@@ -1241,12 +1503,16 @@
 
         const callerName = callerLabel(t.callerModel);
         const callerEffort = callerName === '主模型' ? '' : t.callerEffort || '';
+        const callerMono = peerMonogram('caller', callerName);
         const gptName = t.model || session.model || (t.isLive ? '自动路由中…' : 'GPT');
         const gptEffort = t.effort || '';
-        const speakerMeta = (role, name, effort) => `
+        const gptMono = peerMonogram('gpt', gptName);
+
+        const speakerMeta = (role, mono, name, effort) => `
           <div class="speaker-meta">
-            <span class="speaker-name"><span class="role-pip ${role}"></span>${esc(name)}</span>
-            ${effort ? `<span class="speaker-model">${esc(effort)}</span>` : ''}
+            <span class="peer-avatar ${role}" aria-hidden="true">${esc(mono)}</span>
+            <span class="speaker-name" title="${esc(name)}">${esc(name)}</span>
+            ${effort ? `<span class="speaker-model">· ${esc(effort)}</span>` : ''}
           </div>`;
 
         if (t.isLive) {
@@ -1258,17 +1524,17 @@
                 <span class="num" data-live-started="${esc(t.startedAt)}">已运行 ${esc(fmtElapsed(t.startedAt))}</span>
               </div>
 
-              <div class="speaker-turn">
+              <div class="speaker-turn caller" data-speaker-role="caller" data-speaker-name="${esc(callerName)}" data-speaker-short="主模型" data-speaker-mono="${esc(callerMono)}">
                 <div class="speaker-line">
-                  ${speakerMeta('caller', callerName, callerEffort)}
+                  ${speakerMeta('caller', callerMono, callerName, callerEffort)}
                   <button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="prompt" title="复制提问" aria-label="复制提问">${ICONS.copy}</button>
                 </div>
                 ${promptBlockHtml}
               </div>
 
-              <div class="speaker-turn">
+              <div class="speaker-turn gpt" data-speaker-role="gpt" data-speaker-name="${esc(gptName)}" data-speaker-short="GPT" data-speaker-mono="${esc(gptMono)}">
                 <div class="speaker-line">
-                  ${speakerMeta('gpt', gptName, gptEffort)}
+                  ${speakerMeta('gpt', gptMono, gptName, gptEffort)}
                 </div>
                 <div class="msg-body" data-live-partial data-len="${(t.partialResponse || '').length}">${partialHtml}</div>
                 <p class="muted" style="margin:7px 0 0;display:flex;align-items:center;gap:7px;font-size:12px">
@@ -1282,6 +1548,8 @@
 
         const failed = Boolean(t.status && t.status !== 'ok');
         const hasResponse = Boolean(String(t.response || '').trim());
+        const isPreflightQuotaBlock = !t.roundNumber && t.status === 'quota_exhausted' && !hasResponse;
+
         let failNoteHtml = '';
         if (failed) {
           const durForNote = fmtDuration(t.elapsedSec);
@@ -1289,21 +1557,44 @@
             t.status === 'timeout'
               ? `本轮${durForNote ? `在 ${durForNote} 时` : ''}超时中断`
               : t.status === 'quota_exhausted'
-                ? '额度已满，本轮未能完成'
+                ? (isPreflightQuotaBlock ? '派发前检测到当前账号额度已满，未启动 GPT 轮次' : '额度已满，本轮未能完成')
                 : '本轮异常中断';
           const noteText = hasResponse ? `${baseNote}，以下是已收到的部分回复` : baseNote;
           const canResume = t.status !== 'quota_exhausted' && /^[0-9a-f-]{36}$/i.test(String(t.sessionId || ''));
           const resumeCmd = `python3 "$COUNCIL_PY" resume --session ${t.sessionId} "接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"`;
+          const errDetKey = `err:${turnKeyBase}`;
+          const errOpen = state.openDetailsKeys.has(errDetKey) ? ' open' : '';
           failNoteHtml = `
             <div class="turn-note">
               <span>${esc(noteText)}</span>
               ${canResume ? `<button type="button" class="note-link" data-copy-text="${esc(resumeCmd)}">复制续接命令</button>` : ''}
-              ${t.error ? `<details class="quiet-details note-raw"><summary>原始错误</summary><code>${esc(t.error)}</code></details>` : ''}
+              ${t.error ? `<details class="quiet-details note-raw" data-detail-key="${esc(errDetKey)}"${errOpen}><summary>原始错误</summary><code>${esc(t.error)}</code></details>` : ''}
             </div>`;
         }
-        const responseHtml = hasResponse || !failed ? `<div class="msg-body">${renderMarkdown(t.response)}</div>` : '';
+
         const durTxt = fmtDuration(t.elapsedSec);
         const timeMeta = [durTxt, fmtShortTime(t.isoTime)].filter(Boolean).join(' · ');
+
+        if (isPreflightQuotaBlock) {
+          return `
+            <article class="round-section" id="${anchorId}" data-nav-anchor="${anchorId}">
+              <div class="round-divider">
+                ${roundLabelHtml}
+                <span class="num">${esc(timeMeta)}</span>
+              </div>
+              <div class="speaker-turn caller" data-speaker-role="caller" data-speaker-name="${esc(callerName)}" data-speaker-short="主模型" data-speaker-mono="${esc(callerMono)}">
+                <div class="speaker-line">
+                  ${speakerMeta('caller', callerMono, callerName, callerEffort)}
+                  <button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="prompt" title="复制提问" aria-label="复制提问">${ICONS.copy}</button>
+                </div>
+                ${failNoteHtml}
+                ${promptBlockHtml}
+              </div>
+            </article>
+          `;
+        }
+
+        const responseHtml = hasResponse || !failed ? `<div class="msg-body">${renderMarkdown(t.response)}</div>` : '';
 
         return `
           <article class="round-section" id="${anchorId}" data-nav-anchor="${anchorId}">
@@ -1312,17 +1603,17 @@
               <span class="num">${esc(timeMeta)}</span>
             </div>
 
-            <div class="speaker-turn">
+            <div class="speaker-turn caller" data-speaker-role="caller" data-speaker-name="${esc(callerName)}" data-speaker-short="主模型" data-speaker-mono="${esc(callerMono)}">
               <div class="speaker-line">
-                ${speakerMeta('caller', callerName, callerEffort)}
+                ${speakerMeta('caller', callerMono, callerName, callerEffort)}
                 <button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="prompt" title="复制提问" aria-label="复制提问">${ICONS.copy}</button>
               </div>
               ${promptBlockHtml}
             </div>
 
-            <div class="speaker-turn">
+            <div class="speaker-turn gpt" data-speaker-role="gpt" data-speaker-name="${esc(gptName)}" data-speaker-short="GPT" data-speaker-mono="${esc(gptMono)}">
               <div class="speaker-line">
-                ${speakerMeta('gpt', gptName, gptEffort)}
+                ${speakerMeta('gpt', gptMono, gptName, gptEffort)}
                 ${hasResponse ? `<button type="button" class="btn-copy-ico btn-copy" data-turn-idx="${origIdx}" data-field="response" title="复制回复" aria-label="复制回复">${ICONS.copy}</button>` : ''}
               </div>
               ${failNoteHtml}
@@ -1334,9 +1625,15 @@
       .join('');
 
     els.detailHistory.innerHTML = `
-      <header class="detail-top">
+      <header class="detail-top" id="detail-top">
         <div class="topic-head">
-          <h2 class="topic-title">${esc(cleanTitle)}</h2>
+          <div class="topic-title-stack">
+            <div class="topic-eyebrow">
+              <span class="cat-badge">${esc(category)}</span>
+              ${session.hasWriteAccess ? '<span class="cat-sub">可写工作区</span>' : ''}
+            </div>
+            <h2 class="topic-title">${esc(cleanTitle)}</h2>
+          </div>
           <div class="topic-tools">
             <button type="button" class="icon-trigger ${state.techInfoOpen ? 'active' : ''}" id="btn-tech-toggle" title="查看会话 ID 与工作目录" aria-label="会话技术信息">${ICONS.info}</button>
             <button type="button" class="icon-trigger ${state.menuOpen ? 'active' : ''}" id="btn-menu-toggle" title="归档或清理此议题" aria-label="更多操作">${ICONS.more}</button>
@@ -1347,11 +1644,30 @@
         ${techDrawerHtml}
       </header>
 
+      ${renderStickyContextBar(session, dialogueTurns, cleanTitle, category)}
       ${renderResultCallout(session)}
       ${roundsHtml}
     `;
 
-    syncQuickNavRail(session, dialogueTurns);
+    const pillsEl = document.getElementById('sticky-pills');
+    if (pillsEl) {
+      pillsEl.addEventListener(
+        'wheel',
+        () => {
+          lastUserPillScrollAt = Date.now();
+        },
+        { passive: true }
+      );
+      pillsEl.addEventListener(
+        'touchmove',
+        () => {
+          lastUserPillScrollAt = Date.now();
+        },
+        { passive: true }
+      );
+    }
+
+    scheduleStickySync();
   }
 
   function tickLiveTimers() {
@@ -1480,6 +1796,7 @@
   els.btnSidebarToggle.addEventListener('click', () => {
     state.sidebarCollapsed = !state.sidebarCollapsed;
     renderList(true);
+    scheduleStickySync();
   });
 
   if (els.btnBack) {
@@ -1551,36 +1868,57 @@
     renderDetail(true);
     if (changed && els.detailPane) {
       els.detailPane.scrollTop = 0;
-      updateQuickNavScrollState();
+      scheduleStickySync();
     }
   });
 
   els.detailPane.addEventListener(
-    'scroll',
+    'wheel',
     () => {
-      els.detailPane.classList.add('is-scrolling');
-      if (scrollHideTimer) clearTimeout(scrollHideTimer);
-      scrollHideTimer = setTimeout(() => {
-        els.detailPane.classList.remove('is-scrolling');
-      }, 1100);
-
-      if (scrollRafPending) return;
-      scrollRafPending = true;
-      window.requestAnimationFrame(() => {
-        scrollRafPending = false;
-        updateQuickNavScrollState();
-      });
+      pinnedJumpUntil = 0;
+    },
+    { passive: true }
+  );
+  els.detailPane.addEventListener(
+    'touchmove',
+    () => {
+      pinnedJumpUntil = 0;
     },
     { passive: true }
   );
 
-  els.qnavTop.addEventListener('click', () => {
-    els.detailPane.scrollTo({ top: 0, behavior: 'smooth' });
-  });
+  els.detailPane.addEventListener(
+    'scroll',
+    () => {
+      scheduleStickySync();
+    },
+    { passive: true }
+  );
 
-  els.qnavBottom.addEventListener('click', () => {
-    els.detailPane.scrollTo({ top: els.detailPane.scrollHeight, behavior: 'smooth' });
-  });
+  // Native <details> toggle does NOT bubble: capture=true persists open state & updates sticky spy
+  els.detailPane.addEventListener(
+    'toggle',
+    (e) => {
+      const det = e.target;
+      if (det && det.tagName === 'DETAILS') {
+        const key = det.getAttribute('data-detail-key');
+        if (key) {
+          if (det.open) state.openDetailsKeys.add(key);
+          else state.openDetailsKeys.delete(key);
+        }
+        scheduleStickySync();
+      }
+    },
+    true
+  );
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(() => scheduleStickySync());
+    ro.observe(els.detailPane);
+    ro.observe(els.detailHistory);
+  } else {
+    window.addEventListener('resize', () => scheduleStickySync(), { passive: true });
+  }
 
   async function executeSessionAction(sessionId, action, confirmDelete = false) {
     const res = await apiFetch('/api/session-action', {
@@ -1609,6 +1947,16 @@
   });
 
   els.detailPane.addEventListener('click', (e) => {
+    const edgeBtn = e.target.closest('[data-scroll-edge]');
+    if (edgeBtn) {
+      const dir = edgeBtn.getAttribute('data-scroll-edge');
+      els.detailPane.scrollTo({
+        top: dir === 'top' ? 0 : els.detailPane.scrollHeight,
+        behavior: 'smooth',
+      });
+      return;
+    }
+
     const jumpBtn = e.target.closest('[data-jump-id]');
     if (jumpBtn) {
       jumpToDetailAnchor(jumpBtn.getAttribute('data-jump-id'));
@@ -1671,7 +2019,9 @@
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(txt).then(() => {
           rawCopyBtn.textContent = '已复制';
-          setTimeout(() => { rawCopyBtn.textContent = orig; }, 1100);
+          setTimeout(() => {
+            rawCopyBtn.textContent = orig;
+          }, 1100);
         });
       }
       return;
@@ -1683,7 +2033,7 @@
     const tIdx = Number(copyBtn.getAttribute('data-turn-idx'));
     const field = copyBtn.getAttribute('data-field');
     const turn = session && Array.isArray(session.turns) ? session.turns[tIdx] : null;
-    const text = turn ? (field === 'prompt' ? turn.prompt : (turn.response || turn.error || '')) : '';
+    const text = turn ? (field === 'prompt' ? turn.prompt : turn.response || turn.error || '') : '';
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(() => {
         copyBtn.innerHTML = ICONS.check;

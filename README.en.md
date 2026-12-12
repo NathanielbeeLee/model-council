@@ -7,7 +7,7 @@
 **Heterogeneous Dual-Model Peer Debate, Consensus Co-Design & Adversarial Review Plugin for Google Antigravity**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.1.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.2.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -32,9 +32,9 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
 
 ## Key Features
 
-1. **Minimalist Editorial Side-Pane Board (`模型议会`)**
-   - Persistent **Left-List + Right-Detail split layout** (`>= 440px`), clean two-line sidebar rhythm, borderless document-style dialogue stream, `1.5px` inline SVG icons, hover-reveal copy buttons, and scroll-reveal quick-jump dots/arrows.
-   - **Transparent Dual-Model Telemetry**: Shows exact models and reasoning efforts on both sides of every round (e.g., `Gemini 4 Carbon · high ⇄ gpt-6.3-astra · high`).
+1. **Dual-Surface Council Board (`模型议会`)**
+   - Persistent **Left-List + Right-Detail split layout** (`>= 440px`), distinct main-model indigo proposal surfaces vs. crisp GPT response cards, semantic consensus decision cards, and a **constant-height 38px speaker-aware sticky round bar** with top/bottom jump controls.
+   - **Transparent Dual-Model Telemetry**: Shows exact models and reasoning efforts on both sides of every round (e.g., `Claude Opus 5.5 · high` / `Gemini 4 Carbon · high ⇄ gpt-6.3-astra · high`).
    - **Smart Expandable Pulse Track**: Auto-expands live bidirectional communication pulse & 1-click `Cancel` button during active turns; collapses cleanly to a 1-line summary once settled.
 
 2. **Adaptive Model Catalog & Quota-Saving Routing Strategies**

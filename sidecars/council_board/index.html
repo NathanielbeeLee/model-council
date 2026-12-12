@@ -121,29 +121,18 @@
       </aside>
 
       <section class="detail-pane" id="detail-pane" aria-label="议会详情">
-        <div class="detail-nav-bar" id="detail-nav-bar">
-          <button type="button" class="btn-quiet" id="btn-back">← 返回列表</button>
-        </div>
-
         <div class="detail-canvas" id="detail-main">
+          <div class="detail-nav-bar" id="detail-nav-bar">
+            <button type="button" class="btn-quiet" id="btn-back">← 返回列表</button>
+          </div>
           <div id="action-confirm-slot"></div>
           <div id="detail-history">
             <div class="empty-state" id="empty-detail">
               <p class="empty-title">暂无议会讨论</p>
-              <p class="empty-sub">当 Gemini 与 GPT 开始方案互辩、编码协同或独立终审时，核心共识与讨论过程会呈现在这里。</p>
+              <p class="empty-sub">当主模型与 GPT 开始方案互辩、编码协同或独立终审时，核心共识与讨论过程会呈现在这里。</p>
             </div>
           </div>
         </div>
-
-        <aside class="quick-nav-rail hidden" id="quick-nav-rail" aria-label="快捷定位">
-          <button type="button" class="qnav-arrow" id="qnav-top" title="回到顶部" aria-label="回到顶部">
-            <svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
-          </button>
-          <div class="qnav-dots" id="qnav-dots"></div>
-          <button type="button" class="qnav-arrow" id="qnav-bottom" title="直达底部" aria-label="直达底部">
-            <svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-          </button>
-        </aside>
       </section>
     </main>
   </div>
