@@ -3639,7 +3639,6 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         print(f"[model-council] mode=cleanup action=remove_local status=ok root_session_id={root_sid} removed={len(matched_idxs)}")
         return EXIT_OK
 
-    codex_bin = find_codex_bin()
     with history_file_lock(timeout_sec=15.0):
         _, pre_records = _read_history_records_locked()
     pre_root_sid, _, pre_agy_ids, pre_matched_idxs, _, _ = _collect_root_group_records(pre_records, target_sid)
@@ -3725,6 +3724,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         )
         rpc_errors: list[str] = []
         if thread_ids:
+            codex_bin = find_codex_bin()
             with AppServerClient(codex_bin) as client:
                 if action == "delete_both" or source == "agy_sync":
                     for tid in thread_ids:

@@ -1034,7 +1034,7 @@ class CodexDispatchV23Tests(unittest.TestCase):
                 conv_a,
             ]
         )
-        with mock.patch.object(cd, "find_codex_bin", return_value="/usr/bin/true"), mock.patch.object(
+        with mock.patch.object(cd, "find_codex_bin", return_value=sys.executable), mock.patch.object(
             cd, "AppServerClient", _MidFlightSharingClient
         ):
             rc = cd.cmd_cleanup(race_args)
@@ -1081,7 +1081,7 @@ class CodexDispatchV23Tests(unittest.TestCase):
         del_args = cd.build_parser().parse_args(
             ["cleanup", "--session", uuid_del_sid, "--action", "delete_both", "--confirm-delete"]
         )
-        with mock.patch.object(cd, "find_codex_bin", return_value="/usr/bin/true"), mock.patch.object(
+        with mock.patch.object(cd, "find_codex_bin", return_value=sys.executable), mock.patch.object(
             cd, "AppServerClient", _MidFlightDeleteSharingClient
         ):
             rc_del = cd.cmd_cleanup(del_args)
