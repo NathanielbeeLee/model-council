@@ -1088,6 +1088,1101 @@ class CodexDispatchV23Tests(unittest.TestCase):
         self.assertEqual(rc_del, cd.EXIT_ERROR)
         self.assertEqual(del_rpc_calls, ["thread/read"], "thread/delete RPC must never fire if root became shared mid-flight")
 
+    def test_v45_r01_scoped_untracked_resume_guard_and_prompt_file_safety(self) -> None:
+        conv_a = "aaaaaaaa-1111-4111-8111-111111111111"
+        conv_b = "bbbbbbbb-2222-4222-8222-222222222222"
+        unknown_sid = "01a26a00-1111-7111-8111-999999999999"
+        owned_b_sid = "01a26a00-2222-7222-8222-999999999999"
+
+        cd.append_history_record(
+            {
+                "dispatch_id": "d-owned-b",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": owned_b_sid,
+                "root_session_id": owned_b_sid,
+                "agy_conversation_id": conv_b,
+                "title": "[研讨] B 会话专属",
+                "prompt": "p",
+                "response": "r",
+            }
+        )
+
+        # R01-a: Scoped resume on unknown/evicted thread is rejected before spawning Codex
+        res_untracked = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "resume",
+                "--session",
+                unknown_sid,
+                "follow up",
+            ],
+            env=self._subproc_env(ANTIGRAVITY_CONVERSATION_ID=conv_a, CODEX_CLI_PATH=sys.executable),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res_untracked.returncode, cd.EXIT_USAGE)
+        self.assertIn("untracked or unowned", res_untracked.stderr)
+
+        # R01-b: Even with --allow-untracked-resume, hijacking another conversation's session is strictly forbidden!
+        res_hijack = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "resume",
+                "--session",
+                owned_b_sid,
+                "--allow-untracked-resume",
+                "attempt cross-conv hijack",
+            ],
+            env=self._subproc_env(ANTIGRAVITY_CONVERSATION_ID=conv_a, CODEX_CLI_PATH=sys.executable),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res_hijack.returncode, cd.EXIT_USAGE)
+        self.assertIn("another Antigravity conversation", res_hijack.stderr)
+
+        # Safe --prompt-file rejects sensitive credential files and symlinks
+        env_file = self.td / ".env.production"
+        env_file.write_text("SECRET=123\n", encoding="utf-8")
+        parser = cd.build_parser()
+        with self.assertRaises(ValueError):
+            cd.read_raw_body(parser.parse_args(["discuss", "--prompt-file", str(env_file)]))
+
+        # Mutually exclusive --with-mcp and --with-docs-mcp rejected with EXIT_USAGE
+        res_mcp_conflict = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "discuss",
+                "-C",
+                str(self.td),
+                "--with-mcp",
+                "--with-docs-mcp",
+                "hello",
+            ],
+            env=self._subproc_env(CODEX_CLI_PATH=sys.executable),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res_mcp_conflict.returncode, cd.EXIT_USAGE)
+        self.assertIn("mutually exclusive", res_mcp_conflict.stderr)
+
+    def test_v45_r02_r07_o1_fast_append_orphan_pruning_root_cap_and_torn_tail_repair(self) -> None:
+        now = 1_800_000_000.0
+        old_ts = now - (31 * 86400)
+
+        # 1. Seed initial history -> triggers initial compaction + creates history-meta.json
+        with mock.patch("time.time", return_value=now - 100):
+            self.assertTrue(
+                cd.append_history_record(
+                    {
+                        "dispatch_id": "d-fast-1",
+                        "mode": "discuss",
+                        "status": "ok",
+                        "session_id": "sid-fast",
+                        "root_session_id": "sid-fast",
+                        "prompt": "p1",
+                        "response": "r1",
+                    }
+                )
+            )
+            self.assertTrue((self.td / "history-meta.json").is_file())
+
+            # Second append within compaction budget uses O(1) fast-append (compacted == False) without calling _atomic_write_bytes on HISTORY_FILE!
+            with mock.patch.object(cd, "_atomic_write_bytes", wraps=cd._atomic_write_bytes) as spy_atomic:
+                compacted = cd._append_history_record_locked(
+                    {
+                        "dispatch_id": "d-fast-2",
+                        "mode": "resume",
+                        "status": "ok",
+                        "session_id": "sid-fast",
+                        "root_session_id": "sid-fast",
+                        "prompt": "p2",
+                        "response": "r2",
+                    }
+                )
+            self.assertFalse(compacted, "Healthy append within budget must use O(1) fast append")
+            self.assertEqual(spy_atomic.call_count, 0)
+
+        # 2. Simulate torn trailing half-line (missing '\n' and invalid JSON) + expired dialogue + orphan conclude/lifecycle
+        expired_and_orphans = [
+            json.dumps({"ts": old_ts, "dispatch_id": "d-old", "mode": "discuss", "status": "ok", "session_id": "s-exp", "root_session_id": "s-exp"}),
+            json.dumps({"ts": now - 50, "dispatch_id": "c-orphan", "based_on_dispatch_id": "d-old", "mode": "conclude", "verdict": "agreed", "session_id": "s-exp", "root_session_id": "s-exp", "response": "orphan"}),
+            json.dumps({"ts": now - 40, "dispatch_id": "lc-orphan", "mode": "lifecycle", "lifecycle_action": "archived", "session_id": "s-exp", "root_session_id": "s-exp"}),
+        ]
+        # Append valid lines + torn half-line without trailing newline -> forces safe compaction & repair!
+        with open(cd.HISTORY_FILE, "ab") as fh:
+            fh.write(("\n".join(expired_and_orphans) + "\n" + '{"ts": 123, "broken_half_line').encode("utf-8"))
+
+        with mock.patch("time.time", return_value=now):
+            self.assertTrue(
+                cd._append_history_record_locked(
+                    {
+                        "dispatch_id": "d-repaired",
+                        "mode": "discuss",
+                        "status": "ok",
+                        "session_id": "sid-repaired",
+                        "root_session_id": "sid-repaired",
+                        "prompt": "ok",
+                        "response": "ok",
+                    }
+                )
+            )
+            _, clean_recs = cd._read_history_records_locked(now_ts=now)
+
+        dids = {r.get("dispatch_id") for r in clean_recs}
+        self.assertIn("d-fast-1", dids)
+        self.assertIn("d-fast-2", dids)
+        self.assertIn("d-repaired", dids)
+        self.assertNotIn("d-old", dids)
+        self.assertNotIn("c-orphan", dids, "Orphan conclude without surviving dialogue must be pruned")
+        self.assertNotIn("lc-orphan", dids, "Orphan lifecycle without surviving dialogue must be pruned")
+
+        # 3. Root-whole soft cap eviction preserves `live_roots` and `pending_user` roots while evicting oldest completed roots atomically
+        cap_pairs: list[tuple[str, dict]] = []
+        for idx_r in range(5):
+            r_name = f"root-{idx_r}"
+            d_obj = {
+                "ts": now - 500 + idx_r * 10,
+                "dispatch_id": f"did-{idx_r}",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": r_name,
+                "root_session_id": r_name,
+                "prompt": "p",
+                "response": "r",
+            }
+            cap_pairs.append((json.dumps(d_obj), d_obj))
+            if idx_r == 1:
+                c_pending = {
+                    "ts": now - 495 + idx_r * 10,
+                    "dispatch_id": f"con-{idx_r}",
+                    "based_on_dispatch_id": f"did-{idx_r}",
+                    "mode": "conclude",
+                    "verdict": "pending_user",
+                    "status": "ok",
+                    "session_id": r_name,
+                    "root_session_id": r_name,
+                    "response": "need user choice",
+                }
+                cap_pairs.append((json.dumps(c_pending), c_pending))
+
+        _, kept_objs = cd._prune_orphan_and_excess_history(
+            cap_pairs,
+            ref_ts=now,
+            max_roots=3,
+            live_roots={"root-0"},
+        )
+        kept_roots = {o["root_session_id"] for o in kept_objs}
+        # root-0 is protected (live), root-1 is protected (pending_user), root-4 is newest -> root-2 and root-3 evicted cleanly!
+        self.assertEqual(kept_roots, {"root-0", "root-1", "root-4"})
+
+    def test_v45_r04_r06_single_connection_batch_cleanup_and_partial_busy_isolation(self) -> None:
+        conv_a = "aaaaaaaa-1111-4111-8111-111111111111"
+        s1 = "01a26a00-0001-7000-8000-000000000001"
+        s2 = "01a26a00-0002-7000-8000-000000000002"
+        s3 = "01a26a00-0003-7000-8000-000000000003"
+        for sid in (s1, s2, s3):
+            cd.append_history_record(
+                {
+                    "dispatch_id": f"d-{sid[-1]}",
+                    "mode": "discuss",
+                    "status": "ok",
+                    "session_id": sid,
+                    "root_session_id": sid,
+                    "agy_conversation_id": conv_a,
+                    "title": f"[研讨] 批量议题 {sid[-1]}",
+                    "prompt": "p",
+                    "response": "r",
+                }
+            )
+
+        client_inits = 0
+        archived_rpcs: list[str] = []
+
+        class _BatchMockClient:
+            def __init__(self, _bin: str) -> None:
+                nonlocal client_inits
+                client_inits += 1
+
+            def __enter__(self) -> "_BatchMockClient":
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def call(self, method: str, params: dict, timeout_sec: float = 6.0) -> dict:
+                tid = params["threadId"]
+                if method == "thread/read":
+                    # s2 is active in Codex Desktop -> must skip s2 with remote_active WITHOUT aborting s3!
+                    st_type = "active" if tid == s2 else "idle"
+                    return {"result": {"thread": {"id": tid, "status": {"type": st_type}}}}
+                if method == "thread/archive":
+                    archived_rpcs.append(tid)
+                    return {"result": {}}
+                return {"result": {}}
+
+        parser = cd.build_parser()
+        # Destructive action rejects batch >1 sessions
+        bad_batch = parser.parse_args(
+            ["cleanup", "--session", s1, "--session", s2, "--action", "remove_local"]
+        )
+        self.assertEqual(cd.cmd_cleanup(bad_batch), cd.EXIT_USAGE)
+
+        batch_args = parser.parse_args(
+            [
+                "cleanup",
+                "--session",
+                s1,
+                "--session",
+                s2,
+                "--session",
+                s3,
+                "--action",
+                "archive",
+                "--source",
+                "manual",
+                "--conversation",
+                conv_a,
+                "--json",
+            ]
+        )
+        out_buf: list[str] = []
+        with mock.patch.object(cd, "find_codex_bin", return_value=sys.executable), mock.patch.object(
+            cd, "AppServerClient", _BatchMockClient
+        ), mock.patch("builtins.print", side_effect=lambda *a, **kw: out_buf.append(" ".join(str(x) for x in a)) if kw.get("file") is not sys.stderr else None):
+            rc = cd.cmd_cleanup(batch_args)
+
+        self.assertEqual(rc, cd.EXIT_LOCK_BUSY)
+        self.assertEqual(client_inits, 1, "Batch cleanup must reuse a SINGLE AppServerClient connection")
+        self.assertEqual(archived_rpcs, [s1, s3], "s1 and s3 must archive cleanly while active s2 is skipped")
+        summary = json.loads(out_buf[-1])
+        self.assertEqual([r["status"] for r in summary["results"]], ["ok", "remote_active", "ok"])
+
+    def test_v45_r08_quota_auth_sig_prevents_stale_account_cache_overwrite(self) -> None:
+        fake_codex_home = self.td / "codex_home"
+        fake_codex_home.mkdir()
+        auth_file = fake_codex_home / "auth.json"
+        auth_file.write_text('{"token":"acct_A"}\n', encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(fake_codex_home)}, clear=False):
+            sig_a = cd.compute_codex_auth_sig()
+            self.assertNotEqual(sig_a, "missing")
+            acc_a = {"result": {"account": {"type": "chatgpt", "email": "a@example.com", "planType": "team"}}}
+            acc_b = {"result": {"account": {"type": "chatgpt", "email": "b@example.com", "planType": "plus"}}}
+            rl_ok = {"result": {"ordinaryUsageAllowed": True, "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 22}}}}
+
+            snap_a = cd.evaluate_quota_snapshot(acc_a, rl_ok, direct_clean=True, auth_sig=sig_a)
+            cd.save_quota_cache(snap_a, expected_auth_sig=sig_a)
+            self.assertEqual(cd.load_quota_cache()["account_email"], "a@example.com")
+
+            # User switches ~/.codex/auth.json to Account B while a long task from Account A is still running!
+            auth_file.write_text('{"token":"acct_B_longer_payload"}\n', encoding="utf-8")
+            sig_b = cd.compute_codex_auth_sig()
+            self.assertNotEqual(sig_a, sig_b)
+
+            # Old Account A cache is immediately invalidated by auth_sig mismatch
+            self.assertIsNone(cd.load_quota_cache())
+
+            # Account B refreshes and writes fresh cache
+            snap_b = cd.evaluate_quota_snapshot(acc_b, rl_ok, direct_clean=True, auth_sig=sig_b)
+            cd.save_quota_cache(snap_b, expected_auth_sig=sig_b)
+
+            # Now Account A's finishing turn tries to save its stale post-turn quota snapshot -> MUST NOT overwrite Account B!
+            stale_a = cd.evaluate_quota_snapshot(
+                acc_a, rl_ok, direct_clean=True, checked_at=snap_b["checked_at"] + 50, auth_sig=sig_a
+            )
+            cd.save_quota_cache(stale_a, expected_auth_sig=sig_a)
+
+            loaded_after = cd.load_quota_cache()
+            assert loaded_after is not None
+            self.assertEqual(loaded_after["account_email"], "b@example.com")
+            self.assertEqual(loaded_after["auth_sig"], sig_b)
+
+    def test_v45_r09_r10_r11_r12_delta_cancel_commentary_guard_post_rl_and_mcp_pgid(self) -> None:
+        # R12-a: TOML MCP server discovery handles bare, double-quoted, and single-quoted server names on Python 3.9+
+        cfg_toml = self.td / "custom_config.toml"
+        cfg_toml.write_text(
+            textwrap.dedent(
+                """\
+                model_provider = "openai"
+                [mcp_servers.my_custom_db]
+                command = "npx"
+                [mcp_servers."company.internal/search"]
+                command = "node"
+                [mcp_servers.'single-quoted-mcp'.env]
+                KEY = "1"
+                [mcp_servers.context7]
+                command = "npx"
+                """
+            ),
+            encoding="utf-8",
+        )
+        discovered = cd.discover_configured_mcp_servers(cfg_toml)
+        self.assertIn("my_custom_db", discovered)
+        self.assertIn("company.internal/search", discovered)
+        self.assertIn("single-quoted-mcp", discovered)
+        self.assertEqual(
+            cd.format_toml_mcp_disable_arg("company.internal/search"),
+            'mcp_servers."company.internal/search".enabled=false',
+        )
+
+        # Synthetic Codex binary covering:
+        # 1) commentary_only -> R10 incomplete_commentary_only_output
+        # 2) fail_and_broken_rl -> R11 account/rateLimits/read exception after failure still saves history & resume_hint
+        # 3) stream_coop_cancel -> R09 streaming deltas + cooperative cancel-<did>.req + R12 child process group cleanup
+        child_pid_file = self.td / "grandchild.pid"
+        fake_codex = self.td / "v45_codex.py"
+        fake_codex.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, os, subprocess, sys, time
+                if "--version" in sys.argv:
+                    print("0.177.1")
+                    sys.exit(0)
+                scenario = os.environ.get("V45_SCENARIO", "commentary_only")
+                if scenario == "stream_coop_cancel":
+                    # Spawn a sleeping grandchild in the same process group to verify AppServerClient.close() reaps process group!
+                    gc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                    open({str(child_pid_file)!r}, "w").write(str(gc.pid))
+
+                for raw in sys.stdin:
+                    msg = json.loads(raw)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        time.sleep(0.08)
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+                    elif method == "account/read":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"account": {{"type": "chatgpt", "email": "u@example.com", "planType": "team"}}}}}}), flush=True)
+                    elif method == "account/rateLimits/read":
+                        if scenario == "fail_and_broken_rl" and os.environ.get("RL_CALL_COUNT") == "1":
+                            sys.exit(1)  # Crash mid-RPC during post-failure rateLimits probe!
+                        os.environ["RL_CALL_COUNT"] = "1"
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"ordinaryUsageAllowed": True, "rateLimits": {{"limitId": "codex", "primary": {{"usedPercent": 8}}}}}}}}), flush=True)
+                    elif method == "model/list":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"data": [{{"id": "gpt-6.3-astra", "supportedReasoningEfforts": [{{"reasoningEffort": "high"}}]}}]}}}}), flush=True)
+                    elif method == "thread/start":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": "01a26a00-7777-7777-8777-777777777777"}}}}}}), flush=True)
+                    elif method == "thread/name/set":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+                    elif method == "turn/interrupt":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+                    elif method == "turn/start":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": "turn-45"}}}}}}), flush=True)
+                        if scenario == "commentary_only":
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "01a26a00-7777-7777-8777-777777777777", "turnId": "turn-45", "item": {{"id": "i1", "type": "agentMessage", "phase": "commentary", "text": "正在先读目录结构…"}}}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "01a26a00-7777-7777-8777-777777777777", "turn": {{"id": "turn-45", "status": "completed"}}}}}}), flush=True)
+                        elif scenario == "fail_and_broken_rl":
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "01a26a00-7777-7777-8777-777777777777", "turn": {{"id": "turn-45", "status": "failed", "error": {{"message": "upstream stream reset"}}}}}}}}), flush=True)
+                        elif scenario == "stream_coop_cancel":
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "01a26a00-7777-7777-8777-777777777777", "turnId": "turn-45", "itemId": "i-stream", "delta": "流式第一段："}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": "01a26a00-7777-7777-8777-777777777777", "turnId": "turn-45", "itemId": "i-stream", "delta": "已定位锁竞争根因。"}}}}), flush=True)
+                            time.sleep(15)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        # R10: Commentary-only completed turn MUST return EXIT_ERROR with incomplete_commentary_only_output & resume_hint
+        r10 = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "check"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V45_SCENARIO="commentary_only"),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r10.returncode, cd.EXIT_ERROR, r10.stdout + r10.stderr)
+        self.assertIn("incomplete_commentary_only_output", r10.stdout)
+        self.assertIn("history_saved: true", r10.stdout)
+        self.assertIn("resume_hint:", r10.stdout)
+        self.assertIn("正在先读目录结构", r10.stdout)
+
+        # R11: Broken post-failure rateLimits/read must NOT crash before saving history & printing resume_hint
+        r11 = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "check2"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V45_SCENARIO="fail_and_broken_rl"),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r11.returncode, cd.EXIT_ERROR, r11.stdout + r11.stderr)
+        self.assertIn("upstream stream reset", r11.stdout)
+        self.assertIn("history_saved: true", r11.stdout)
+        self.assertIn("resume_hint:", r11.stdout)
+
+        # R09 + R12-b: Streaming deltas + cooperative cancel-<dispatch_id>.req saves streamed partial text & kills process group grandchild!
+        import time as time_mod
+
+        proc_cancel = subprocess.Popen(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "stream test"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V45_SCENARIO="stream_coop_cancel"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        try:
+            live_did = ""
+            t_wait0 = time_mod.monotonic()
+            while time_mod.monotonic() - t_wait0 < 8.0:
+                live_obj = cd.read_live_active_turn()
+                if live_obj and "已定位锁竞争根因" in str(live_obj.get("partial_response") or ""):
+                    live_did = str(live_obj["dispatch_id"])
+                    break
+                time_mod.sleep(0.1)
+            self.assertTrue(bool(live_did), "Streaming deltas must update active turn partial_response live")
+
+            # Request cooperative cancel via cancel-<did>.req marker
+            cancel_marker = cd.cancel_request_file_for_dispatch(live_did)
+            cancel_marker.write_text("cancel\n", encoding="utf-8")
+            out_c, err_c = proc_cancel.communicate(timeout=10)
+        finally:
+            if proc_cancel.poll() is None:
+                proc_cancel.kill()
+                with contextlib.suppress(Exception):
+                    proc_cancel.communicate(timeout=2)
+        self.assertEqual(proc_cancel.returncode, 130, out_c + err_c)
+        self.assertIn("status=interrupted", out_c)
+        self.assertIn("history_saved: true", out_c)
+        self.assertIn("resume_hint:", out_c)
+        self.assertFalse(cancel_marker.exists(), "clear_active_turn must clean up cancel-<did>.req marker")
+
+        with cd.history_file_lock(timeout_sec=5.0):
+            _, recs_c = cd._read_history_records_locked()
+        last_rec = recs_c[-1]
+        self.assertEqual(last_rec["status"], "interrupted")
+        self.assertIn("流式第一段：已定位锁竞争根因。", last_rec["response"])
+
+        if child_pid_file.is_file():
+            gc_pid = int(child_pid_file.read_text().strip())
+            for _ in range(15):
+                if not cd.is_pid_alive(gc_pid):
+                    break
+                time_mod.sleep(0.1)
+            self.assertFalse(cd.is_pid_alive(gc_pid), "Process-group teardown must leave zero orphan grandchildren")
+
+    def test_v45_post_review_p0_p1_hardening_edges(self) -> None:
+        import time as time_mod
+
+        now_ts = time_mod.time()
+        conv_a = "11111111-1111-4111-8111-111111111111"
+        conv_b = "22222222-2222-4222-8222-222222222222"
+        expired_root = "01a26b00-0000-7000-8000-000000000001"
+        surviving_child = "01a26b00-0000-7000-8000-000000000002"
+        live_only_sid = "01a26b00-0000-7000-8000-000000000003"
+        untracked_sid = "01a26b00-0000-7000-8000-000000000004"
+
+        # 1) P0-01: Expired root record missing, only derived child surviving under conv_b -> conv_a --allow-untracked-resume MUST reject!
+        cd.append_history_record(
+            {
+                "ts": now_ts - 120.0,
+                "dispatch_id": "d-child-b",
+                "mode": "resume",
+                "status": "ok",
+                "session_id": surviving_child,
+                "parent_session_id": expired_root,
+                "root_session_id": expired_root,
+                "agy_conversation_id": conv_b,
+                "title": "[研讨] B 的派生线程",
+                "prompt": "p",
+                "response": "r",
+            }
+        )
+        meta_exp = cd.lookup_session_history_meta(expired_root)
+        self.assertTrue(meta_exp.get("exists"))
+        self.assertEqual(meta_exp.get("agy_conversation_id"), conv_b)
+
+        p_res = cd.build_parser()
+        args_hijack_expired = p_res.parse_args(
+            ["resume", "--session", expired_root, "--allow-untracked-resume", "-C", str(self.td), "try hijack"]
+        )
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": conv_a}, clear=False), mock.patch.object(
+            cd, "find_codex_bin", return_value="/bin/echo"
+        ):
+            rc_exp = cd.cmd_resume(args_hijack_expired)
+        self.assertEqual(rc_exp, cd.EXIT_USAGE, "Expired root with surviving conv_b child must reject conv_a resume")
+
+        # Live in-flight turn in conv_b (AND unscoped live turn from another live PID) rejects conv_a --allow-untracked-resume!
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+        try:
+            for live_conv in (conv_b, ""):
+                cd.write_active_turn(
+                    {
+                        "dispatch_id": "live-other-turn",
+                        "pid": sleeper.pid,
+                        "mode": "discuss",
+                        "state": "responding",
+                        "session_id": live_only_sid,
+                        "root_session_id": live_only_sid,
+                        "agy_conversation_id": live_conv,
+                        "started_at": now_ts - 5.0,
+                    }
+                )
+                try:
+                    args_hijack_live = p_res.parse_args(
+                        ["resume", "--session", live_only_sid, "--allow-untracked-resume", "-C", str(self.td), "try live hijack"]
+                    )
+                    with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": conv_a}, clear=False), mock.patch.object(
+                        cd, "find_codex_bin", return_value="/bin/echo"
+                    ):
+                        rc_live = cd.cmd_resume(args_hijack_live)
+                    self.assertEqual(rc_live, cd.EXIT_USAGE, f"Live turn (conv={live_conv!r}) must reject conv_a claim")
+                finally:
+                    cd.clear_active_turn("live-other-turn", live_conv)
+        finally:
+            sleeper.terminate()
+            with contextlib.suppress(Exception):
+                sleeper.wait(timeout=3)
+
+        # Round-2 P0-01: If initial strict write_active_turn fails with OSError, resume MUST exit EXIT_ERROR with ZERO AppServerClient instantiations!
+        rpc_created = 0
+
+        class _NeverStartClient:
+            def __init__(self, *_a: object, **_kw: object) -> None:
+                nonlocal rpc_created
+                rpc_created += 1
+
+        args_claim_io_fail = p_res.parse_args(
+            ["resume", "--session", untracked_sid, "--allow-untracked-resume", "-C", str(self.td), "claim io fail"]
+        )
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": conv_a}, clear=False), mock.patch.object(
+            cd, "find_codex_bin", return_value="/bin/echo"
+        ), mock.patch.object(cd, "AppServerClient", _NeverStartClient), mock.patch.object(
+            cd, "_atomic_write_bytes", side_effect=OSError("simulated ENOSPC during active claim")
+        ):
+            rc_io = cd.cmd_resume(args_claim_io_fail)
+        self.assertEqual(rc_io, cd.EXIT_ERROR)
+        self.assertEqual(rpc_created, 0, "Failed active-turn claim must abort before starting AppServerClient")
+
+        # 2) P1-01, P1-02 & Round-2 P1-03 / P2-02:
+        #    - Shared-root (root, conv_a) pending_user survives BOTH conv_b resume AND legacy unscoped resume on conv_b's derived SID / ambiguous SID!
+        #    - append_history_record safely normalizes ts=None and ts=10**25 without TypeError/OverflowError!
+        self.assertTrue(
+            cd.append_history_record(
+                {
+                    "ts": None,
+                    "dispatch_id": "d-null-ts",
+                    "mode": "discuss",
+                    "status": "ok",
+                    "session_id": "sid-null-ts",
+                    "root_session_id": "sid-null-ts",
+                    "agy_conversation_id": conv_a,
+                    "prompt": "p",
+                    "response": "r",
+                }
+            )
+        )
+        self.assertTrue(
+            cd.append_history_record(
+                {
+                    "ts": 10**25,
+                    "dispatch_id": "d-huge-ts",
+                    "mode": "discuss",
+                    "status": "ok",
+                    "session_id": "sid-huge-ts",
+                    "root_session_id": "sid-huge-ts",
+                    "agy_conversation_id": conv_a,
+                    "prompt": "p",
+                    "response": "r",
+                }
+            )
+        )
+        prune_pairs = [(json.dumps(obj), obj) for obj in [
+            # Malformed timestamps (None, bool, string, huge)
+            {"ts": None, "dispatch_id": "bad1", "mode": "discuss", "status": "ok", "session_id": "r-bad-ts", "root_session_id": "r-bad-ts"},
+            {"ts": "not-a-number", "dispatch_id": "bad2", "mode": "discuss", "status": "ok", "session_id": "r-bad-ts2", "root_session_id": "r-bad-ts2"},
+            {"ts": True, "dispatch_id": "bad3", "mode": "discuss", "status": "ok", "session_id": "r-bad-ts3", "root_session_id": "r-bad-ts3"},
+            # Oldest root: shared between conv_a (pending_user) and conv_b derived SID + legacy unscoped resume on conv_b derived SID AND unknown SID!
+            {"ts": now_ts - 5000, "dispatch_id": "sh-d1", "mode": "discuss", "status": "ok", "session_id": "r-shared-pend", "root_session_id": "r-shared-pend", "agy_conversation_id": conv_a},
+            {"ts": now_ts - 4900, "dispatch_id": "sh-c1", "mode": "conclude", "verdict": "pending_user", "status": "ok", "session_id": "r-shared-pend", "root_session_id": "r-shared-pend", "agy_conversation_id": conv_a},
+            {"ts": now_ts - 4850, "dispatch_id": "sh-b0", "mode": "resume", "status": "ok", "session_id": "sid-b-branch", "parent_session_id": "r-shared-pend", "root_session_id": "r-shared-pend", "agy_conversation_id": conv_b},
+            {"ts": now_ts - 4800, "dispatch_id": "sh-b-legacy", "mode": "resume", "status": "ok", "session_id": "sid-b-branch", "root_session_id": "r-shared-pend"},
+            {"ts": now_ts - 4750, "dispatch_id": "sh-unowned-legacy", "mode": "resume", "status": "ok", "session_id": "sid-unowned-branch", "root_session_id": "r-shared-pend"},
+            # Two more protected roots so max_roots=2 is already exceeded by protected roots alone!
+            {"ts": now_ts - 3000, "dispatch_id": "p2-d", "mode": "discuss", "status": "ok", "session_id": "r-prot-2", "root_session_id": "r-prot-2", "agy_conversation_id": conv_a},
+            {"ts": now_ts - 2900, "dispatch_id": "p2-c", "mode": "conclude", "verdict": "pending_user", "status": "ok", "session_id": "r-prot-2", "root_session_id": "r-prot-2", "agy_conversation_id": conv_a},
+            # Evictable settled old root
+            {"ts": now_ts - 2000, "dispatch_id": "ev-d", "mode": "discuss", "status": "ok", "session_id": "r-evict-me", "root_session_id": "r-evict-me", "agy_conversation_id": conv_a},
+            # Brand-new record protected via protected_roots={"r-brand-new"}
+            {"ts": now_ts - 1, "dispatch_id": "new-d", "mode": "discuss", "status": "ok", "session_id": "r-brand-new", "root_session_id": "r-brand-new", "agy_conversation_id": conv_a},
+        ]]
+        kept_pruned, _ = cd._prune_orphan_and_excess_history(
+            prune_pairs,
+            ref_ts=now_ts,
+            max_roots=2,
+            protected_roots={"r-brand-new"},
+        )
+        kept_roots = {json.loads(ln).get("root_session_id") for ln in kept_pruned}
+        self.assertIn("r-shared-pend", kept_roots, "Legacy unscoped resume must never clear conv_a pending_user protection")
+        self.assertIn("r-prot-2", kept_roots)
+        self.assertIn("r-brand-new", kept_roots, "Newly appended root must survive compaction even when max_roots protected")
+        self.assertNotIn("r-evict-me", kept_roots)
+
+        # 3) P1-03, P1-04 & P2-03: Unscoped mixed-conv batch rejection, 0 RPCs under history.lock, --only-settled guard, and partial JSON output on RPC TimeoutError
+        sid_a1 = "01a26b00-1111-7000-8000-000000000011"
+        sid_a2 = "01a26b00-1111-7000-8000-000000000012"
+        sid_a3 = "01a26b00-1111-7000-8000-000000000013"
+        for s_id, v_state in ((sid_a1, "agreed"), (sid_a2, "pending_user"), (sid_a3, "compromise")):
+            cd.append_history_record(
+                {
+                    "ts": now_ts,
+                    "dispatch_id": f"d-{s_id[-2:]}",
+                    "mode": "discuss",
+                    "status": "ok",
+                    "session_id": s_id,
+                    "root_session_id": s_id,
+                    "agy_conversation_id": conv_a,
+                    "title": f"Topic {s_id[-2:]}",
+                    "prompt": "p",
+                    "response": "r",
+                }
+            )
+            cd.append_history_record(
+                {
+                    "ts": now_ts + 1,
+                    "dispatch_id": f"c-{s_id[-2:]}",
+                    "based_on_dispatch_id": f"d-{s_id[-2:]}",
+                    "mode": "conclude",
+                    "verdict": v_state,
+                    "status": "ok",
+                    "session_id": s_id,
+                    "root_session_id": s_id,
+                    "agy_conversation_id": conv_a,
+                    "response": "summary",
+                }
+            )
+
+        # Unscoped batch mixing conv_a (sid_a1) and conv_b (surviving_child) MUST return EXIT_USAGE
+        args_mixed = p_res.parse_args(
+            ["cleanup", "--session", sid_a1, "--session", surviving_child, "--action", "archive", "--source", "agy_sync", "--json"]
+        )
+        self.assertEqual(cd.cmd_cleanup(args_mixed), cd.EXIT_USAGE)
+
+        # Scoped batch with --only-settled where sid_a1 succeeds, sid_a2 is skipped (pending_user != settled), and sid_a3 hits RPC TimeoutError!
+        # Also verify history.lock is NOT held during ANY RPC call!
+        rpc_lock_free_checks: list[bool] = []
+
+        class LockCheckingTimeoutClient:
+            def __init__(self, _bin: str) -> None:
+                pass
+
+            def __enter__(self) -> "LockCheckingTimeoutClient":
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def call(self, method: str, params: dict, timeout_sec: float = 6.0) -> dict:
+                # Attempt non-blocking history_file_lock inside RPC to prove cmd_cleanup released history.lock before RPC!
+                with cd.history_file_lock(timeout_sec=0.05):
+                    rpc_lock_free_checks.append(True)
+                tid = params.get("threadId")
+                if tid == sid_a3 and method == "thread/archive":
+                    raise TimeoutError("simulated slow remote archive timeout")
+                if method == "thread/read":
+                    return {"result": {"thread": {"id": tid, "status": {"type": "idle"}}}}
+                return {"result": {}}
+
+        import io
+        buf_json = io.StringIO()
+        args_partial = p_res.parse_args(
+            [
+                "cleanup",
+                "--session",
+                sid_a1,
+                "--session",
+                sid_a2,
+                "--session",
+                sid_a3,
+                "--action",
+                "archive",
+                "--only-settled",
+                "--conversation",
+                conv_a,
+                "--json",
+            ]
+        )
+        with mock.patch.object(cd, "find_codex_bin", return_value="/bin/echo"), mock.patch.object(
+            cd, "AppServerClient", LockCheckingTimeoutClient
+        ), contextlib.redirect_stdout(buf_json):
+            rc_part = cd.cmd_cleanup(args_partial)
+        self.assertEqual(rc_part, cd.EXIT_LOCK_BUSY)
+        self.assertTrue(len(rpc_lock_free_checks) >= 3, "Every RPC must execute outside history.lock")
+        parsed_part = json.loads(buf_json.getvalue().strip().splitlines()[-1])
+        by_sid = {r["session_id"]: r for r in parsed_part["results"]}
+        self.assertTrue(by_sid[sid_a1]["ok"])
+        self.assertEqual(by_sid[sid_a2]["status"], "not_settled")
+        self.assertEqual(by_sid[sid_a3]["status"], "rpc_timeout")
+
+        # Round-2 P1-04, P1-05 & P2-01:
+        # - `resume -s workspace-write --phase 执行磋商` reopens debate -> `--only-settled` MUST skip (`not_settled`)
+        # - Non-dict `thread` in `thread/read` (`{"result": {"thread": "bad"}}`) MUST NOT raise AttributeError and still emits `--json`
+        # - Concurrent `cmd_conclude` while `cmd_cleanup` holds per-root cleanup marker during Step 3 RPC MUST return EXIT_LOCK_BUSY
+        sid_reconsult = "01a26b00-1111-7000-8000-000000000014"
+        sid_baddict = "01a26b00-1111-7000-8000-000000000015"
+        sid_conc_guard = "01a26b00-1111-7000-8000-000000000016"
+        for s_id in (sid_reconsult, sid_baddict, sid_conc_guard):
+            cd.append_history_record(
+                {
+                    "ts": now_ts,
+                    "dispatch_id": f"d-{s_id[-2:]}",
+                    "mode": "discuss",
+                    "status": "ok",
+                    "session_id": s_id,
+                    "root_session_id": s_id,
+                    "agy_conversation_id": conv_a,
+                    "title": f"Topic {s_id[-2:]}",
+                    "prompt": "p",
+                    "response": "r",
+                }
+            )
+            cd.append_history_record(
+                {
+                    "ts": now_ts + 1,
+                    "dispatch_id": f"c-{s_id[-2:]}",
+                    "based_on_dispatch_id": f"d-{s_id[-2:]}",
+                    "mode": "conclude",
+                    "verdict": "agreed",
+                    "status": "ok",
+                    "session_id": s_id,
+                    "root_session_id": s_id,
+                    "agy_conversation_id": conv_a,
+                    "response": "agreed",
+                }
+            )
+        # Re-open debate on sid_reconsult via write-mode `执行磋商`
+        cd.append_history_record(
+            {
+                "ts": now_ts + 2,
+                "dispatch_id": "d-reconsult-14",
+                "mode": "resume",
+                "phase": "执行磋商",
+                "sandbox": "workspace-write",
+                "status": "ok",
+                "session_id": sid_reconsult,
+                "root_session_id": sid_reconsult,
+                "agy_conversation_id": conv_a,
+                "title": "Topic 14",
+                "prompt": "reconsult",
+                "response": "reopened",
+            }
+        )
+
+        concurrent_conclude_rc: list[int] = []
+
+        class _MidRpcConcludeAndBadDictClient:
+            def __init__(self, _bin: str) -> None:
+                pass
+
+            def __enter__(self) -> "_MidRpcConcludeAndBadDictClient":
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def call(self, method: str, params: dict, timeout_sec: float = 6.0) -> dict:
+                tid = params.get("threadId")
+                if tid == sid_baddict and method == "thread/read":
+                    return {"result": {"thread": "malformed-string-thread"}}
+                if tid == sid_conc_guard and method == "thread/archive":
+                    # Spawn another process attempting `conclude` on sid_conc_guard mid-archive RPC!
+                    r_con = subprocess.run(
+                        [
+                            sys.executable,
+                            str(SCRIPT_DIR / "council_dispatch.py"),
+                            "conclude",
+                            "--session",
+                            sid_conc_guard,
+                            "--verdict",
+                            "pending_user",
+                            "try mutate verdict mid-archive",
+                        ],
+                        env=self._env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    concurrent_conclude_rc.append(r_con.returncode)
+                if method == "thread/read":
+                    return {"result": {"thread": {"id": tid, "status": {"type": "idle"}}}}
+                return {"result": {}}
+
+        _MidRpcConcludeAndBadDictClient._env = self._subproc_env(ANTIGRAVITY_CONVERSATION_ID=conv_a)
+        buf_r2 = io.StringIO()
+        args_r2 = p_res.parse_args(
+            [
+                "cleanup",
+                "--session",
+                sid_reconsult,
+                "--session",
+                sid_baddict,
+                "--session",
+                sid_conc_guard,
+                "--action",
+                "archive",
+                "--only-settled",
+                "--conversation",
+                conv_a,
+                "--json",
+            ]
+        )
+        with mock.patch.object(cd, "find_codex_bin", return_value="/bin/echo"), mock.patch.object(
+            cd, "AppServerClient", _MidRpcConcludeAndBadDictClient
+        ), contextlib.redirect_stdout(buf_r2):
+            rc_r2 = cd.cmd_cleanup(args_r2)
+        self.assertEqual(rc_r2, cd.EXIT_ERROR)
+        parsed_r2 = json.loads(buf_r2.getvalue().strip().splitlines()[-1])
+        by_sid_r2 = {r["session_id"]: r for r in parsed_r2["results"]}
+        self.assertEqual(by_sid_r2[sid_reconsult]["status"], "not_settled", "Write-mode 执行磋商 must reopen debate in Python too")
+        self.assertEqual(by_sid_r2[sid_baddict]["status"], "empty_thread_status", "Non-dict thread must fail gracefully with JSON")
+        self.assertTrue(by_sid_r2[sid_conc_guard]["ok"])
+        self.assertEqual(concurrent_conclude_rc, [cd.EXIT_LOCK_BUSY], "Concurrent conclude during archive RPC must return EXIT_LOCK_BUSY")
+
+        # 4) P1-07, P2-04 & P1-10: Unclosed streaming secret redaction, spaced TOML MCP section header, and POSIX FIFO non-blocking guard
+        partial_leak = '配置检查: api_key = "super_secret_unclosed_value'
+        redacted_partial = cd.redact_streaming_partial(partial_leak)
+        self.assertNotIn("super_secret_unclosed_value", redacted_partial)
+        self.assertIn("***REDACTED***", redacted_partial)
+
+        partial_pem = "key:\n-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgw"
+        self.assertNotIn("MIIEvgIBADAN", cd.redact_streaming_partial(partial_pem))
+
+        spaced_toml = self.td / "spaced_mcp.toml"
+        spaced_toml.write_text('[ mcp_servers . "spaced-server" ]\ncommand = "node"\n', encoding="utf-8")
+        self.assertIn("spaced-server", cd.discover_configured_mcp_servers(spaced_toml))
+
+        if os.name != "nt" and hasattr(os, "mkfifo"):
+            fifo_p = self.td / "writerless.fifo"
+            os.mkfifo(fifo_p)
+            import time as t_fifo
+            t_f0 = t_fifo.monotonic()
+            with self.assertRaises(ValueError) as fifo_ctx:
+                cd._read_safe_utf8_file(str(fifo_p), "--prompt-file", max_bytes=65536)
+            self.assertLess(t_fifo.monotonic() - t_f0, 1.0, "Writerless FIFO must fail non-blockingly")
+            self.assertIn("regular file", str(fifo_ctx.exception))
+
+        # 5) P1-06 & P1-08: Retry output reset + duplicate item/completed dedup + init-window auth.json switch skips stale quota cache write
+        auth_home = self.td / "codex_init_race"
+        auth_home.mkdir(parents=True, exist_ok=True)
+        auth_json_p = auth_home / "auth.json"
+        auth_json_p.write_text('{"acct":"A"}\n', encoding="utf-8")
+
+        race_codex = self.td / "race_codex.py"
+        race_codex.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, os, sys
+                if "--version" in sys.argv:
+                    print("0.177.1")
+                    sys.exit(0)
+                turn_calls = 0
+                for raw in sys.stdin:
+                    msg = json.loads(raw)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method == "initialize":
+                        # User switches auth.json to Account B mid-initialization while this AppServer stays bound to Account A!
+                        open({str(auth_json_p)!r}, "w").write('{{"acct":"B_switched_during_init"}}\\n')
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+                    elif method == "account/read":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"account": {{"type": "chatgpt", "email": "staleA@example.com", "planType": "team"}}}}}}), flush=True)
+                    elif method == "account/rateLimits/read":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"ordinaryUsageAllowed": True, "rateLimits": {{"limitId": "codex", "primary": {{"usedPercent": 11}}}}}}}}), flush=True)
+                    elif method == "model/list":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"data": [{{"id": "gpt-6.3-astra", "supportedReasoningEfforts": [{{"reasoningEffort": "high"}}]}}]}}}}), flush=True)
+                    elif method == "thread/start":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": "01a26b00-8888-7888-8888-888888888888"}}}}}}), flush=True)
+                    elif method == "thread/name/set":
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+                    elif method == "turn/start":
+                        turn_calls += 1
+                        t_id = f"turn-r{{turn_calls}}"
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": t_id}}}}}}), flush=True)
+                        if turn_calls == 1:
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "01a26b00-8888-7888-8888-888888888888", "turnId": t_id, "item": {{"id": "old1", "type": "agentMessage", "text": "STALE_RETRY_1_OUTPUT"}}}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "01a26b00-8888-7888-8888-888888888888", "turn": {{"id": t_id, "status": "failed", "error": {{"message": "429 Too Many Requests, retry-after: 0"}}}}}}}}), flush=True)
+                        else:
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "01a26b00-8888-7888-8888-888888888888", "turnId": t_id, "item": {{"id": "dup-final", "type": "agentMessage", "text": "CLEAN_FINAL_ANSWER"}}}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "01a26b00-8888-7888-8888-888888888888", "turnId": t_id, "item": {{"id": "dup-final", "type": "agentMessage", "text": "CLEAN_FINAL_ANSWER"}}}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "01a26b00-8888-7888-8888-888888888888", "turn": {{"id": t_id, "status": "completed"}}}}}}), flush=True)
+                """
+            ),
+            encoding="utf-8",
+        )
+        if cd.QUOTA_CACHE_FILE.exists():
+            cd.QUOTA_CACHE_FILE.unlink()
+        r_race = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "retry & init race"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(race_codex), CODEX_HOME=str(auth_home)),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(r_race.returncode, cd.EXIT_OK, r_race.stdout + r_race.stderr)
+        self.assertNotIn("STALE_RETRY_1_OUTPUT", r_race.stdout, "Failed retry attempt output must be cleared before retry")
+        self.assertEqual(r_race.stdout.count("CLEAN_FINAL_ANSWER"), 1, "Duplicate item/completed events must be deduplicated")
+        self.assertFalse(
+            cd.QUOTA_CACHE_FILE.exists(),
+            "Account A quota must NOT be cached when auth.json switched to Account B during AppServer init",
+        )
+
+        # 6) Round-2 P1-01: Mid-turn EOF / crash after streaming unclosed secret MUST redact secret in BOTH stdout AND history.jsonl!
+        eof_secret_codex = self.td / "eof_secret_codex.py"
+        eof_secret_codex.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json, sys
+                if "--version" in sys.argv:
+                    print("0.177.1")
+                    sys.exit(0)
+                for raw in sys.stdin:
+                    msg = json.loads(raw)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    if method in ("initialize", "thread/name/set"):
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+                    elif method == "account/read":
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"account": {"type": "chatgpt", "email": "u@example.com", "planType": "team"}}}), flush=True)
+                    elif method == "account/rateLimits/read":
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"ordinaryUsageAllowed": True, "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 5}}}}), flush=True)
+                    elif method == "model/list":
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"data": [{"id": "gpt-6.3-astra", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}]}}), flush=True)
+                    elif method == "thread/start":
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "01a26b00-9999-7999-8999-999999999999"}}}), flush=True)
+                    elif method == "turn/start":
+                        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "turn-eof"}}}), flush=True)
+                        print(json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": "01a26b00-9999-7999-8999-999999999999", "turnId": "turn-eof", "itemId": "i-leak", "delta": '配置片段: api_key = "HALF_STREAMED_EOF_SECRET_9911'}}), flush=True)
+                        sys.exit(1)
+                """
+            ),
+            encoding="utf-8",
+        )
+        r_eof = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "eof secret check"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(eof_secret_codex)),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(r_eof.returncode, cd.EXIT_ERROR)
+        self.assertNotIn("HALF_STREAMED_EOF_SECRET_9911", r_eof.stdout, "Mid-turn EOF stdout must never leak unclosed secret")
+        self.assertIn("***REDACTED***", r_eof.stdout)
+        raw_hist_after_eof = cd.HISTORY_FILE.read_text(encoding="utf-8")
+        self.assertNotIn("HALF_STREAMED_EOF_SECRET_9911", raw_hist_after_eof, "Mid-turn EOF history.jsonl must never leak unclosed secret")
+
+        # 7) Round-3 P1-04 & P1-06:
+        #    - ENOSPC on `_write_root_cleanup_marker` MUST abort BEFORE issuing any `thread/archive` RPC!
+        #    - Dead-PID `recover-<did>.json` snapshot MUST be automatically folded into `history.jsonl` on next locked read!
+        archive_rpcs_on_marker_fail: list[str] = []
+
+        class _MarkerFailCheckClient:
+            def __init__(self, _bin: str) -> None:
+                pass
+
+            def __enter__(self) -> "_MarkerFailCheckClient":
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def call(self, method: str, params: dict, timeout_sec: float = 6.0) -> dict:
+                tid = str(params.get("threadId") or "")
+                if method == "thread/archive":
+                    archive_rpcs_on_marker_fail.append(tid)
+                return {"result": {"thread": {"id": tid, "status": {"type": "idle"}}}}
+
+        sid_mk_fail = "01a26b00-1111-7000-8000-000000000017"
+        cd.append_history_record(
+            {
+                "ts": now_ts,
+                "dispatch_id": "d-mk-17",
+                "mode": "discuss",
+                "status": "ok",
+                "session_id": sid_mk_fail,
+                "root_session_id": sid_mk_fail,
+                "agy_conversation_id": conv_a,
+                "title": "Marker Fail Topic",
+                "prompt": "p",
+                "response": "r",
+            }
+        )
+        orig_atomic = cd._atomic_write_bytes
+
+        def _fail_only_cleanup_marker(target: Path, data: bytes, prefix: str = ".tmp-") -> None:
+            if prefix == ".cleanup-mk-":
+                raise OSError("simulated ENOSPC on cleanup marker")
+            return orig_atomic(target, data, prefix=prefix)
+
+        buf_mk = io.StringIO()
+        args_mk = p_res.parse_args(
+            ["cleanup", "--session", sid_mk_fail, "--action", "archive", "--conversation", conv_a, "--json"]
+        )
+        with mock.patch.object(cd, "find_codex_bin", return_value="/bin/echo"), mock.patch.object(
+            cd, "AppServerClient", _MarkerFailCheckClient
+        ), mock.patch.object(cd, "_atomic_write_bytes", side_effect=_fail_only_cleanup_marker), contextlib.redirect_stdout(buf_mk):
+            rc_mk = cd.cmd_cleanup(args_mk)
+        self.assertEqual(rc_mk, cd.EXIT_ERROR)
+        self.assertEqual(archive_rpcs_on_marker_fail, [], "Cleanup marker write failure must block remote thread/archive RPC")
+
+        # Recovery journal replay when interrupted process was killed BEFORE history.jsonl ever existed!
+        # Also verify cross-conversation `resume --allow-untracked-resume` from conv_b is rejected even when history.jsonl is missing!
+        if cd.HISTORY_FILE.exists():
+            cd.HISTORY_FILE.unlink()
+        sid_rec_journal = "01a26b00-1111-7000-8000-000000000018"
+        snap_file = cd._recovery_snapshot_path("rec-did-18")
+        snap_file.write_text(
+            json.dumps(
+                {
+                    "pid": 99999991,  # non-existent dead PID
+                    "ts": now_ts,
+                    "record": {
+                        "ts": now_ts,
+                        "dispatch_id": "rec-did-18",
+                        "mode": "discuss",
+                        "status": "interrupted",
+                        "turn_started": True,
+                        "session_id": sid_rec_journal,
+                        "root_session_id": sid_rec_journal,
+                        "agy_conversation_id": conv_a,
+                        "title": "[研讨] 强杀恢复快照",
+                        "prompt": "p",
+                        "response": "已恢复的部分流式内容",
+                        "error": "interrupted_by_signal",
+                    },
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(cd.HISTORY_FILE.exists(), "Test precondition: history.jsonl does not exist yet")
+        args_hijack_rec = p_res.parse_args(
+            ["resume", "--session", sid_rec_journal, "--allow-untracked-resume", "-C", str(self.td), "hijack first-turn snap"]
+        )
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": conv_b}, clear=False), mock.patch.object(
+            cd, "find_codex_bin", return_value="/bin/echo"
+        ):
+            rc_rec_hijack = cd.cmd_resume(args_hijack_rec)
+        self.assertEqual(
+            rc_rec_hijack,
+            cd.EXIT_USAGE,
+            "Cross-conv resume must see recover-*.json ownership even when history.jsonl did not exist beforehand",
+        )
+        meta_rec = cd.lookup_session_history_meta(sid_rec_journal)
+        self.assertTrue(meta_rec.get("exists"), "Dead-PID recovery snapshot must fold into history automatically")
+        self.assertEqual(meta_rec.get("agy_conversation_id"), conv_a)
+        self.assertFalse(snap_file.exists(), "Folded recovery snapshot must be unlinked cleanly")
+        self.assertIn("rec-did-18", cd.HISTORY_FILE.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

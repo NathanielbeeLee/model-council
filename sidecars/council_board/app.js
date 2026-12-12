@@ -18,18 +18,126 @@
     chevUp: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>',
   };
 
-  function tokenizeInlineCode(rawLine, inlineCodes) {
-    return String(rawLine ?? '').replace(/`([^`\n]+)`/g, (_, code) => {
-      const idx = inlineCodes.length;
-      inlineCodes.push(`<code>${esc(code)}</code>`);
-      return `\u0000INLINECODE_${idx}\u0000`;
-    });
+  function parseSafeHttpUrl(rawTarget) {
+    const s = String(rawTarget ?? '').trim();
+    if (!/^https?:\/\//i.test(s)) return null;
+    try {
+      const u = new URL(s);
+      if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return null;
+      return u.href;
+    } catch {
+      return null;
+    }
   }
 
-  function formatTokenizedInline(tokenized, inlineCodes) {
+  function parseSafeLocalFileRef(labelText, rawTarget) {
+    const t = String(rawTarget ?? '').trim();
+    if (!t || /[\u0000-\u001f\s]/.test(t)) return null;
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t) && !/^file:\/\//i.test(t)) {
+      return null;
+    }
+    let clean = t;
+    if (/^file:\/\//i.test(clean)) {
+      clean = clean.replace(/^file:\/\/(?:localhost)?/i, '');
+      if (/^\/[A-Za-z]:\//.test(clean)) clean = clean.slice(1);
+      try {
+        clean = decodeURIComponent(clean);
+      } catch {
+        // keep raw path
+      }
+      if (/[\u0000-\u001f]/.test(clean)) return null;
+    }
+    let lineSuffix = '';
+    const mHash = clean.match(/^(.*?)#L(\d+)(?:-L?(\d+))?$/i);
+    if (mHash) {
+      clean = mHash[1];
+      lineSuffix = mHash[3] ? `:${mHash[2]}-${mHash[3]}` : `:${mHash[2]}`;
+    } else {
+      const mCol = clean.match(/^(.*?):(\d+)(?::\d+)?$/);
+      if (mCol && !/^[A-Za-z]$/.test(mCol[1])) {
+        clean = mCol[1];
+        lineSuffix = `:${mCol[2]}`;
+      }
+    }
+    const looksLikeFile =
+      /^(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/])/.test(clean) ||
+      clean.includes('/') ||
+      /\.[A-Za-z0-9]{1,10}$/.test(clean);
+    if (!clean || !looksLikeFile) return null;
+
+    const copyText = `${clean}${lineSuffix}`;
+    let chipLabel = String(labelText || '').trim() || copyText;
+    if (
+      lineSuffix &&
+      !/:\d+(?:-\d+)?$/.test(chipLabel) &&
+      !/#L\d+/i.test(chipLabel)
+    ) {
+      chipLabel = `${chipLabel}${lineSuffix}`;
+    }
+    if (chipLabel.length > 52 && (chipLabel.startsWith('/') || /^[A-Za-z]:[\\/]/.test(chipLabel))) {
+      const parts = clean.split(/[\\/]/).filter(Boolean);
+      const tail = parts.slice(-2).join('/');
+      chipLabel = `${tail || clean}${lineSuffix}`;
+    }
+    return { chipLabel, copyText };
+  }
+
+  function tokenizeInlineCode(rawLine, inlineTokens) {
+    let s = String(rawLine ?? '').replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = inlineTokens.length;
+      inlineTokens.push({
+        html: `<code>${esc(code)}</code>`,
+        rawText: String(code),
+      });
+      return `\u0000INLINECODE_${idx}\u0000`;
+    });
+
+    s = s.replace(/\[([^\[\]\n]+)\]\(([^()\s]+)\)/g, (fullMatch, rawLabel, rawTarget) => {
+      const plainLabel = String(rawLabel).replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, idx) => {
+        const entry = inlineTokens[Number(idx)];
+        return entry ? entry.rawText : '';
+      });
+      const httpHref = parseSafeHttpUrl(rawTarget);
+      if (httpHref) {
+        const labelHtml = formatTokenizedInline(rawLabel, inlineTokens);
+        const idx = inlineTokens.length;
+        inlineTokens.push({
+          html: `<a class="md-link" href="${esc(httpHref)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`,
+          rawText: plainLabel,
+        });
+        return `\u0000INLINELINK_${idx}\u0000`;
+      }
+      const fileRef = parseSafeLocalFileRef(plainLabel, rawTarget);
+      if (fileRef) {
+        const idx = inlineTokens.length;
+        inlineTokens.push({
+          html: `<button type="button" class="md-file-ref" data-copy-text="${esc(fileRef.copyText)}" title="点击复制：${esc(fileRef.copyText)}"><code>${esc(fileRef.chipLabel)}</code></button>`,
+          rawText: fileRef.chipLabel,
+        });
+        return `\u0000INLINELINK_${idx}\u0000`;
+      }
+      return fullMatch;
+    });
+
+    return s;
+  }
+
+  function formatTokenizedInline(tokenized, inlineTokens) {
     let out = esc(tokenized);
     out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    out = out.replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, idx) => inlineCodes[Number(idx)] || '');
+    out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    out = out.replace(
+      /(^|[\s([{"'“‘，。；：！？、])\*([^*\s][^*\n]*?)\*(?=$|[\s)\]}"'”’，。；：！？、.,;:!?])/g,
+      '$1<em>$2</em>'
+    );
+    out = out.replace(/\u0000INLINELINK_(\d+)\u0000/g, (_, idx) => {
+      const entry = inlineTokens[Number(idx)];
+      return entry ? entry.html : '';
+    });
+    out = out.replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, idx) => {
+      const entry = inlineTokens[Number(idx)];
+      return entry ? entry.html : '';
+    });
     return out;
   }
 
@@ -68,30 +176,83 @@
     return aligns;
   }
 
+  function buildCodeBlockHtml(rawInfo, codeBody) {
+    const firstToken = String(rawInfo || '').trim().split(/\s+/)[0] || '';
+    const cleanLang = firstToken.replace(/[^a-zA-Z0-9_+#.-]/g, '').slice(0, 28);
+    const preLangAttr = cleanLang ? ` data-lang="${esc(cleanLang)}"` : '';
+    const headLabel = cleanLang ? esc(cleanLang) : 'code';
+    return `<div class="code-block"><div class="code-head"><span class="code-lang">${headLabel}</span><button type="button" class="btn-code-copy" title="复制代码" aria-label="复制代码">复制</button></div><pre${preLangAttr}><code data-lang="${esc(cleanLang)}">${esc(String(codeBody || '').replace(/\n$/, ''))}</code></pre></div>`;
+  }
+
   function renderMarkdown(raw) {
-    const text = String(raw ?? '').trim();
+    const text = String(raw ?? '').replace(/\u0000/g, '').replace(/\r\n?/g, '\n').trim();
     if (!text) return '<p class="muted">（暂无内容）</p>';
 
     const codeBlocks = [];
     const inlineCodes = [];
-    const withCodeBlocks = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    let withCodeBlocks = text.replace(/```([^\n`]*)\n([\s\S]*?)```/g, (_, lang, code) => {
       const idx = codeBlocks.length;
-      const cleanLang = String(lang || '').trim();
-      const preLangAttr = cleanLang ? ` data-lang="${esc(cleanLang)}"` : '';
-      codeBlocks.push(`<pre${preLangAttr}><code data-lang="${esc(cleanLang)}">${esc(code.replace(/\n$/, ''))}</code></pre>`);
+      codeBlocks.push(buildCodeBlockHtml(lang, code));
+      return `\u0000CODEBLOCK_${idx}\u0000`;
+    });
+    // Support unclosed streaming code fence at tail of partialResponse
+    withCodeBlocks = withCodeBlocks.replace(/```([^\n`]*)\n([\s\S]*)$/, (_, lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(buildCodeBlockHtml(lang, code));
       return `\u0000CODEBLOCK_${idx}\u0000`;
     });
 
     const lines = withCodeBlocks.split('\n');
     const html = [];
-    let listTag = null;
+    const listStack = [];
     let quoteLines = [];
 
-    function closeList() {
-      if (listTag) {
-        html.push(`</${listTag}>`);
-        listTag = null;
+    function closeListToDepth(targetDepth = 0) {
+      while (listStack.length > targetDepth) {
+        const top = listStack.pop();
+        if (top.liOpen) {
+          html.push('</li>');
+        }
+        html.push(`</${top.tag}>`);
       }
+    }
+
+    function openOrAdvanceList(tag, rawIndent, startNum, liHtml, liClass = '') {
+      const indent = rawIndent.replace(/\t/g, '  ').length;
+      const clsAttr = liClass ? ` class="${liClass}"` : '';
+      while (listStack.length > 1 && indent < listStack[listStack.length - 1].indent) {
+        const popped = listStack.pop();
+        if (popped.liOpen) html.push('</li>');
+        html.push(`</${popped.tag}>`);
+      }
+      if (listStack.length === 0) {
+        const openTag = tag === 'ol' && startNum > 1 ? `<ol start="${startNum}">` : `<${tag}>`;
+        html.push(openTag);
+        listStack.push({ tag, indent, liOpen: true });
+        html.push(`<li${clsAttr}>${liHtml}`);
+        return;
+      }
+      const cur = listStack[listStack.length - 1];
+      if (indent >= cur.indent + 2 && listStack.length < 2) {
+        const openTag = tag === 'ol' && startNum > 1 ? `<ol start="${startNum}">` : `<${tag}>`;
+        html.push(openTag);
+        listStack.push({ tag, indent, liOpen: true });
+        html.push(`<li${clsAttr}>${liHtml}`);
+        return;
+      }
+      if (cur.tag !== tag) {
+        closeListToDepth(listStack.length - 1);
+        const openTag = tag === 'ol' && startNum > 1 ? `<ol start="${startNum}">` : `<${tag}>`;
+        html.push(openTag);
+        listStack.push({ tag, indent, liOpen: true });
+        html.push(`<li${clsAttr}>${liHtml}`);
+        return;
+      }
+      if (cur.liOpen) {
+        html.push('</li>');
+      }
+      cur.liOpen = true;
+      html.push(`<li${clsAttr}>${liHtml}`);
     }
 
     function flushQuote() {
@@ -110,28 +271,28 @@
 
       const mCode = trimmed.match(/^\u0000CODEBLOCK_(\d+)\u0000$/);
       if (mCode) {
-        closeList();
+        closeListToDepth(0);
         flushQuote();
         html.push(codeBlocks[Number(mCode[1])] || '');
         continue;
       }
 
       if (!trimmed) {
-        closeList();
+        closeListToDepth(0);
         flushQuote();
         continue;
       }
 
       const mQuote = line.match(/^\s*>\s?(.*)$/);
       if (mQuote) {
-        closeList();
+        closeListToDepth(0);
         quoteLines.push(mQuote[1]);
         continue;
       }
       flushQuote();
 
       if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
-        closeList();
+        closeListToDepth(0);
         html.push('<hr>');
         continue;
       }
@@ -141,7 +302,7 @@
         const headCells = splitTableCells(tokHead);
         const aligns = headCells ? parseTableAlignments(lines[i + 1].trimEnd(), headCells.length) : null;
         if (headCells && aligns) {
-          closeList();
+          closeListToDepth(0);
           const ths = headCells
             .map((c, ci) => `<th style="text-align:${aligns[ci]}">${formatTokenizedInline(c, inlineCodes)}</th>`)
             .join('');
@@ -174,39 +335,36 @@
 
       const mHead = line.match(/^(#{1,4})\s+(.+)$/);
       if (mHead) {
-        closeList();
+        closeListToDepth(0);
         const lvl = Math.min(4, mHead[1].length);
         const tok = tokenizeInlineCode(mHead[2], inlineCodes);
         html.push(`<h${lvl}>${formatTokenizedInline(tok, inlineCodes)}</h${lvl}>`);
         continue;
       }
 
-      const mOl = line.match(/^\s*(\d{1,9})\.\s+(.+)$/);
+      const mOl = line.match(/^(\s*)(\d{1,9})\.\s+(.+)$/);
       if (mOl) {
-        if (listTag !== 'ol') {
-          closeList();
-          const startNum = Number(mOl[1]);
-          html.push(startNum > 1 ? `<ol start="${startNum}">` : '<ol>');
-          listTag = 'ol';
-        }
-        const tok = tokenizeInlineCode(mOl[2], inlineCodes);
-        html.push(`<li>${formatTokenizedInline(tok, inlineCodes)}</li>`);
+        const tok = tokenizeInlineCode(mOl[3], inlineCodes);
+        openOrAdvanceList('ol', mOl[1], Number(mOl[2]), formatTokenizedInline(tok, inlineCodes));
         continue;
       }
 
-      const mUl = line.match(/^\s*[-*+]\s+(.+)$/);
+      const mUl = line.match(/^(\s*)[-*+]\s+(.+)$/);
       if (mUl) {
-        if (listTag !== 'ul') {
-          closeList();
-          html.push('<ul>');
-          listTag = 'ul';
+        const mTask = mUl[2].match(/^\[([ xX])\]\s+([\s\S]+)$/);
+        if (mTask) {
+          const checked = mTask[1].toLowerCase() === 'x';
+          const tok = tokenizeInlineCode(mTask[2], inlineCodes);
+          const taskHtml = `<span class="md-task-box${checked ? ' checked' : ''}" aria-hidden="true">${checked ? '✓' : ''}</span><span>${formatTokenizedInline(tok, inlineCodes)}</span>`;
+          openOrAdvanceList('ul', mUl[1], 1, taskHtml, 'md-task-item');
+        } else {
+          const tok = tokenizeInlineCode(mUl[2], inlineCodes);
+          openOrAdvanceList('ul', mUl[1], 1, formatTokenizedInline(tok, inlineCodes));
         }
-        const tok = tokenizeInlineCode(mUl[1], inlineCodes);
-        html.push(`<li>${formatTokenizedInline(tok, inlineCodes)}</li>`);
         continue;
       }
 
-      closeList();
+      closeListToDepth(0);
       const tok = tokenizeInlineCode(line, inlineCodes);
       const probe = tok.trim();
       const isSubhead = trimmed.length <= 96 && /^\*\*[^*\n]+\*\*$/.test(probe);
@@ -214,7 +372,7 @@
       const pCls = isSubhead ? ' class="md-subhead"' : isCodeLine ? ' class="md-code-line"' : '';
       html.push(`<p${pCls}>${formatTokenizedInline(tok, inlineCodes)}</p>`);
     }
-    closeList();
+    closeListToDepth(0);
     flushQuote();
 
     return html
@@ -486,11 +644,18 @@
         if (entry.forcePollOnHide) {
           needsForcePoll = true;
         }
+        if (typeof entry.onCancel === 'function') {
+          try {
+            entry.onCancel();
+          } catch {
+            // ignore cleanup errors
+          }
+        }
         transientTimers.delete(key);
       }
     }
 
-    function scheduleTransient(key, fn, delayMs, { forcePollOnHide = false } = {}) {
+    function scheduleTransient(key, fn, delayMs, { forcePollOnHide = false, onCancel = null } = {}) {
       if (stoppedForReload) return;
       if (transientTimers.has(key)) {
         clearTimer(transientTimers.get(key).id);
@@ -500,6 +665,13 @@
         if (forcePollOnHide) {
           needsForcePoll = true;
         }
+        if (typeof onCancel === 'function') {
+          try {
+            onCancel();
+          } catch {
+            // ignore
+          }
+        }
         return;
       }
       const id = setTimer(() => {
@@ -508,11 +680,18 @@
           if (forcePollOnHide) {
             needsForcePoll = true;
           }
+          if (typeof onCancel === 'function') {
+            try {
+              onCancel();
+            } catch {
+              // ignore
+            }
+          }
           return;
         }
         fn();
       }, delayMs);
-      transientTimers.set(key, { id, forcePollOnHide });
+      transientTimers.set(key, { id, forcePollOnHide, onCancel });
     }
 
     function parkForHidden() {
@@ -776,11 +955,237 @@
     };
   }
 
+  const copyFeedbackState = new WeakMap();
+  let nextCopyBtnSeq = 1;
+
+  function triggerCopyFeedback(btn, scheduleFn) {
+    if (!btn || typeof btn !== 'object') return;
+    let meta = copyFeedbackState.get(btn);
+    if (!meta) {
+      meta = {
+        id: nextCopyBtnSeq++,
+        active: false,
+        origText: '',
+        origHtml: '',
+      };
+      copyFeedbackState.set(btn, meta);
+    }
+    const isIconBtn = Boolean(btn.classList && btn.classList.contains('btn-copy-ico'));
+    const hasElementChildren = Boolean(btn.children && btn.children.length > 0);
+    if (isIconBtn) {
+      if (!meta.active) {
+        meta.origHtml = btn.innerHTML;
+      }
+      meta.active = true;
+      btn.innerHTML = ICONS.check;
+      if (btn.classList) btn.classList.add('copied');
+    } else if (hasElementChildren) {
+      // Preserve child DOM nodes (e.g. `<code>` inside `.md-file-ref`) without mutating textContent!
+      meta.active = true;
+      if (btn.classList) btn.classList.add('copied');
+      if (typeof btn.setAttribute === 'function') {
+        btn.setAttribute('data-copied', ' ✓ 已复制');
+      }
+    } else {
+      if (!meta.active) {
+        meta.origText = btn.textContent || '复制';
+      }
+      meta.active = true;
+      btn.textContent = '已复制';
+      if (btn.classList) btn.classList.add('copied');
+    }
+
+    const reset = () => {
+      meta.active = false;
+      if (btn.classList) btn.classList.remove('copied');
+      if (isIconBtn) {
+        btn.innerHTML = meta.origHtml || ICONS.copy;
+      } else if (hasElementChildren) {
+        if (typeof btn.removeAttribute === 'function') {
+          btn.removeAttribute('data-copied');
+        }
+      } else {
+        btn.textContent = meta.origText || '复制';
+      }
+    };
+
+    if (typeof scheduleFn === 'function') {
+      scheduleFn(`copy-fb-${meta.id}`, reset, 1200, { onCancel: reset });
+    }
+    return reset;
+  }
+
+  function getBatchArchivableSessions(sessionsList, selectedRootId = '') {
+    if (!Array.isArray(sessionsList)) return [];
+    const sel = String(selectedRootId || '');
+    return sessionsList.filter((s) => {
+      if (!s || !s.rootSessionId) return false;
+      const rid = String(s.rootSessionId);
+      if (rid === sel || rid.startsWith('live-')) return false;
+      if (s.isLive || s.archived || s.hidden || s.isSharedRoot) return false;
+      if (s.activeVerdict !== 'agreed' && s.activeVerdict !== 'compromise') return false;
+      if (s.status && s.status !== 'ok') return false;
+      if (s.lastExecStatus && s.lastExecStatus !== 'ok') return false;
+      return true;
+    });
+  }
+
+  function buildSessionMarkdownBrief(session) {
+    if (!session) return '';
+    const { cleanTitle, category } = parseCleanTitle(session.title, session.mode);
+    const dialogueTurns = (session.turns || []).filter((t) => !t.isConclude && t.mode !== 'conclude');
+    const latestTurn = dialogueTurns[dialogueTurns.length - 1] || null;
+    const caller = callerLabel(latestTurn ? latestTurn.callerModel : session.callerModel);
+    const callerEff = caller === '主模型' ? '' : (latestTurn ? latestTurn.callerEffort : session.callerEffort) || '';
+    const gpt = (latestTurn && latestTurn.model) || session.model || 'GPT Codex';
+    const gptEff = (latestTurn && latestTurn.effort) || session.effort || '';
+    const rounds = typeof session.dialogueRounds === 'number' ? session.dialogueRounds : dialogueTurns.length;
+    const verdictLabel =
+      session.activeVerdict === 'agreed'
+        ? '已达成共识'
+        : session.activeVerdict === 'compromise'
+          ? '折中共识'
+          : session.activeVerdict === 'pending_user'
+            ? '待用户拍板'
+            : session.isLive
+              ? '进行中'
+              : '未落槌';
+
+    const lines = [
+      `# ${cleanTitle}`,
+      '',
+      `- **议题类型**：${category}${session.workspaceName ? ` · 工作区 \`${session.workspaceName}\`` : ''}`,
+      `- **参与模型**：${formatModelWithEffort(caller, callerEff)} ⇄ ${formatModelWithEffort(gpt, gptEff)}`,
+      `- **交锋轮次**：${rounds} 轮 · **状态**：${verdictLabel}`,
+    ];
+
+    if (session.activeConclusion && session.activeConclusion.text) {
+      lines.push('', '## 议会共识结论', '', String(session.activeConclusion.text).trim());
+    }
+
+    for (const t of dialogueTurns) {
+      const rHead = t.roundNumber ? `第 ${t.roundNumber} 轮` : '派发前额度拦截';
+      const phasePart = t.phase ? ` · ${t.phase}` : '';
+      const stPart = t.status && t.status !== 'ok' && !t.isLive ? ` (${t.status})` : '';
+      lines.push('', `## ${rHead}${phasePart}${stPart}`);
+      const cName = callerLabel(t.callerModel);
+      const gName = t.model || session.model || 'GPT Codex';
+      if (t.prompt) {
+        lines.push('', `### ${formatModelWithEffort(cName, cName === '主模型' ? '' : t.callerEffort)}`, '', String(t.prompt).trim());
+      }
+      if (t.response) {
+        lines.push('', `### ${formatModelWithEffort(gName, t.effort)}`, '', String(t.response).trim());
+      } else if (t.error) {
+        lines.push('', `> 中断原因：\`${String(t.error).trim()}\``);
+      }
+    }
+    return lines.join('\n').trim() + '\n';
+  }
+
+  function isQuotaValidForAuth(quotaObj, authSig) {
+    if (!quotaObj || typeof quotaObj !== 'object') return false;
+    const sig = String(authSig || '').trim();
+    if (sig && sig !== 'missing') {
+      return Boolean(quotaObj.auth_sig) && String(quotaObj.auth_sig) === sig;
+    }
+    return !quotaObj.auth_sig;
+  }
+
+  function createQuotaAutoRefreshController(deps = {}) {
+    const isHidden = typeof deps.isHidden === 'function' ? deps.isHidden : () => false;
+    const getAuthSig = typeof deps.getAuthSig === 'function' ? deps.getAuthSig : () => '';
+    const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+    const requestRefresh = deps.requestRefresh;
+    const onApplied = typeof deps.onApplied === 'function' ? deps.onApplied : () => {};
+    const BUSY_COOLDOWN_MS = deps.busyCooldownMs ?? 3500;
+    const ERROR_COOLDOWN_MS = deps.errorCooldownMs ?? 15000;
+
+    let inFlightSig = '';
+    let reqGen = 0;
+    let lastSyncedSig = '';
+    const cooldownUntilBySig = new Map();
+
+    async function maybeRefresh({ authSig, quotaStale, targetModel = '' } = {}) {
+      if (isHidden()) return false;
+      const sig = String(authSig || '').trim();
+      if (!quotaStale || !sig || sig === 'missing') return false;
+      if (inFlightSig === sig) return false;
+      const until = cooldownUntilBySig.get(sig) || 0;
+      if (now() < until) return false;
+
+      inFlightSig = sig;
+      const myGen = ++reqGen;
+      try {
+        const data = await requestRefresh(targetModel);
+        const curSig = String(getAuthSig() || sig).trim();
+        // R08: Drop out-of-order response or response sampled under an older auth.json signature!
+        if (myGen !== reqGen || curSig !== sig) {
+          return false;
+        }
+        if (data && data.authSig && String(data.authSig) !== curSig) {
+          return false;
+        }
+        const safeData =
+          data && data.quota && !isQuotaValidForAuth(data.quota, curSig)
+            ? { ...data, quota: null }
+            : data;
+        if (safeData && safeData.busy) {
+          cooldownUntilBySig.set(sig, now() + BUSY_COOLDOWN_MS);
+          onApplied(safeData, { status: 'busy', authSig: sig });
+          return true;
+        }
+        if (!safeData || safeData.ok === false || !safeData.quota) {
+          cooldownUntilBySig.set(sig, now() + ERROR_COOLDOWN_MS);
+          onApplied(safeData || { ok: false }, { status: 'error', authSig: sig });
+          return false;
+        }
+        cooldownUntilBySig.delete(sig);
+        lastSyncedSig = sig;
+        onApplied(safeData, { status: 'ok', authSig: sig });
+        return true;
+      } catch {
+        if (myGen === reqGen) {
+          cooldownUntilBySig.set(sig, now() + ERROR_COOLDOWN_MS);
+        }
+        return false;
+      } finally {
+        if (inFlightSig === sig) {
+          inFlightSig = '';
+        }
+      }
+    }
+
+    function bumpGeneration() {
+      reqGen += 1;
+      inFlightSig = '';
+      return reqGen;
+    }
+
+    function getDebugSnapshot() {
+      return {
+        inFlightSig,
+        reqGen,
+        lastSyncedSig,
+        cooldowns: Object.fromEntries(cooldownUntilBySig.entries()),
+      };
+    }
+
+    return {
+      maybeRefresh,
+      bumpGeneration,
+      getDebugSnapshot,
+    };
+  }
+
   globalThis.__councilPromptPreview = extractPromptIntentPreview;
   globalThis.__councilSplitVerdict = splitVerdictLeadAndRest;
   globalThis.__councilFmtCompactAge = fmtCompactAge;
   globalThis.__councilRefreshCompactAgeNodes = refreshCompactAgeNodes;
   globalThis.__councilCreatePollScheduler = createBoardPollScheduler;
+  globalThis.__councilTriggerCopyFeedback = triggerCopyFeedback;
+  globalThis.__councilGetBatchArchivableSessions = getBatchArchivableSessions;
+  globalThis.__councilBuildMarkdownBrief = buildSessionMarkdownBrief;
+  globalThis.__councilCreateQuotaAutoRefreshController = createQuotaAutoRefreshController;
 
   globalThis.__codexRenderMarkdown = renderMarkdown;
   globalThis.__codexParseCleanTitle = parseCleanTitle;
@@ -788,6 +1193,23 @@
   globalThis.__councilStripLeadPrefix = stripLeadVerdictPrefix;
   if (typeof document === 'undefined') {
     return;
+  }
+
+  function parseCssLuminance(bg) {
+    const s = String(bg || '').trim();
+    const mRgb = s.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?/i);
+    if (mRgb) {
+      const alpha = mRgb[4] !== undefined ? Number(mRgb[4]) : 1;
+      if (alpha === 0) return null;
+      return (0.299 * Number(mRgb[1]) + 0.587 * Number(mRgb[2]) + 0.114 * Number(mRgb[3])) / 255;
+    }
+    const mSrgb = s.match(/color\(\s*srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?/i);
+    if (mSrgb) {
+      const alpha = mSrgb[4] !== undefined ? Number(mSrgb[4]) : 1;
+      if (alpha === 0) return null;
+      return 0.299 * Number(mSrgb[1]) + 0.587 * Number(mSrgb[2]) + 0.114 * Number(mSrgb[3]);
+    }
+    return null;
   }
 
   function syncHostTheme() {
@@ -798,15 +1220,51 @@
       return;
     }
     const bg = getComputedStyle(document.body).backgroundColor || '';
-    const m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-    if (m) {
-      const lum = (0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3])) / 255;
-      document.documentElement.setAttribute('data-theme', lum < 0.45 ? 'dark' : 'light');
+    const lum = parseCssLuminance(bg);
+    const nextTheme =
+      lum !== null
+        ? lum < 0.45
+          ? 'dark'
+          : 'light'
+        : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light';
+    if (document.documentElement.getAttribute('data-theme') !== nextTheme) {
+      document.documentElement.setAttribute('data-theme', nextTheme);
     }
   }
   syncHostTheme();
 
-  const UI_VERSION = '4.4.1';
+  let themeSyncRaf = false;
+  function scheduleHostThemeSync() {
+    if (themeSyncRaf) return;
+    themeSyncRaf = true;
+    window.requestAnimationFrame(() => {
+      themeSyncRaf = false;
+      syncHostTheme();
+    });
+  }
+  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+    const themeObs = new MutationObserver(() => scheduleHostThemeSync());
+    themeObs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['style', 'class'],
+    });
+  }
+  if (window.matchMedia) {
+    const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (typeof darkMq.addEventListener === 'function') {
+      darkMq.addEventListener('change', () => scheduleHostThemeSync());
+    }
+  }
+
+  function preferredScrollBehavior() {
+    return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? 'auto'
+      : 'smooth';
+  }
+
+  const UI_VERSION = '4.5.0';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -851,7 +1309,12 @@
 
   let state = {
     conversationId: null,
+    convEpoch: 0,
     etag: '',
+    authSig: '',
+    quotaStale: false,
+    authSwitched: false,
+    cliPrefix: '',
     quota: null,
     settings: {
       strategy: 'auto',
@@ -863,6 +1326,7 @@
     activeTurn: null,
     searchOpen: false,
     quotaDrawerOpen: false,
+    dismissedQuotaAlertKey: '',
     settingsDrawerOpen: false,
     sidebarCollapsed: false,
     topologyOverrideByRoot: {},
@@ -870,6 +1334,8 @@
     techInfoOpen: false,
     menuOpen: false,
     pendingConfirm: null,
+    opToastText: '',
+    opToastKind: 'ok',
     refreshError: '',
     refreshNotice: '',
     sessions: [],
@@ -920,9 +1386,13 @@
     q7Val: document.getElementById('q7-val'),
     q7Fill: document.getElementById('q7-fill'),
     activeBanner: document.getElementById('active-banner'),
+    opToast: document.getElementById('op-toast'),
     btnRefresh: document.getElementById('btn-refresh'),
     btnSidebarToggle: document.getElementById('btn-sidebar-toggle'),
     cntAll: document.getElementById('cnt-all'),
+    cntDiscuss: document.getElementById('cnt-discuss'),
+    cntRun: document.getElementById('cnt-run'),
+    cntReview: document.getElementById('cnt-review'),
     tabArchived: document.getElementById('tab-archived'),
     cntArch: document.getElementById('cnt-arch'),
     modeTabs: document.getElementById('mode-tabs'),
@@ -1023,10 +1493,47 @@
     ];
   }
 
+  function getSupportedExtraEfforts() {
+    const qModels =
+      state.quota && Array.isArray(state.quota.available_models) ? state.quota.available_models : [];
+    const extras = new Set();
+    for (const m of qModels) {
+      if (m && Array.isArray(m.efforts)) {
+        for (const e of m.efforts) {
+          if (e === 'max' || e === 'ultra') extras.add(e);
+        }
+      }
+    }
+    if (state.settings && (state.settings.default_effort === 'max' || state.settings.default_effort === 'ultra')) {
+      extras.add(state.settings.default_effort);
+    }
+    return extras;
+  }
+
+  function showOpToast(text, kind = 'ok', autoClearMs = 3800) {
+    state.opToastText = String(text || '').trim();
+    state.opToastKind = kind;
+    if (!els.opToast) return;
+    if (!state.opToastText) {
+      els.opToast.className = 'op-toast hidden';
+      els.opToast.innerHTML = '';
+      return;
+    }
+    const cls = kind === 'error' ? 'op-toast is-error' : kind === 'warn' ? 'op-toast is-warn' : 'op-toast';
+    els.opToast.className = cls;
+    els.opToast.innerHTML = `<span>${esc(state.opToastText)}</span><button type="button" class="op-toast-close" id="btn-toast-close" aria-label="关闭提示">×</button>`;
+    if (autoClearMs > 0) {
+      pollScheduler.scheduleTransient('op-toast-clear', () => {
+        showOpToast('', 'ok', 0);
+      }, autoClearMs);
+    }
+  }
+
   function renderSettings(force = false) {
     const cfg = state.settings || {};
     const avail = getAvailableModelOptions();
-    const sig = JSON.stringify([cfg, state.settingsDrawerOpen, state.searchOpen, avail.map((m) => m.id)]);
+    const extraEfforts = Array.from(getSupportedExtraEfforts());
+    const sig = JSON.stringify([cfg, state.settingsDrawerOpen, state.searchOpen, avail.map((m) => m.id), extraEfforts]);
     if (!force && sig === state.settingsSig) return;
     state.settingsSig = sig;
 
@@ -1042,6 +1549,17 @@
     els.settingsDrawer.classList.toggle('hidden', !state.settingsDrawerOpen);
 
     els.selStrategy.value = strat;
+    for (const extra of ['max', 'ultra']) {
+      const existingOpt = els.selDefaultEffort.querySelector(`option[value="${extra}"]`);
+      if (extraEfforts.includes(extra) && !existingOpt) {
+        const opt = document.createElement('option');
+        opt.value = extra;
+        opt.textContent = extra === 'ultra' ? 'ultra（旗舰极境）' : 'max（超深推演）';
+        els.selDefaultEffort.appendChild(opt);
+      } else if (!extraEfforts.includes(extra) && existingOpt) {
+        existingOpt.remove();
+      }
+    }
     els.selDefaultEffort.value = cfg.default_effort || 'auto';
     els.chkAutoSync.checked = cfg.auto_sync_lifecycle !== false;
 
@@ -1103,9 +1621,55 @@
     }
   }
 
+  function computeQuotaAlertKey(q) {
+    if (!q) {
+      return state.refreshError ? `noq:${state.refreshError}` : '';
+    }
+    const exhausted = Boolean(q.exhausted);
+    const pPct = typeof q.primary_used_percent === 'number' ? q.primary_used_percent : null;
+    const sPct = typeof q.secondary_used_percent === 'number' ? q.secondary_used_percent : null;
+    const highWarn = (pPct !== null && pPct >= 90) || (sPct !== null && sPct >= 95);
+    if (!exhausted && !state.refreshError && !highWarn) return '';
+    return `${q.account_fp || ''}:${q.bucket_id || ''}:${exhausted ? 'ex' : 'warn'}:${state.refreshError || ''}`;
+  }
+
+  function formatQuotaResetDisplay(q) {
+    const stripTz = (s) => String(s || '').replace(/\s+[+-]\d{4}$/, '').trim();
+    const pPct = typeof q.primary_used_percent === 'number' ? q.primary_used_percent : null;
+    const sPct = typeof q.secondary_used_percent === 'number' ? q.secondary_used_percent : null;
+    const pEx = pPct !== null && pPct >= 100;
+    const sEx = sPct !== null && sPct >= 100;
+    const pLocal = stripTz(q.primary_resets_local);
+    const sLocal = stripTz(q.secondary_resets_local);
+    const nextLocal = stripTz(q.next_reset_local);
+
+    if (pEx && sEx) {
+      const pEpoch = Number(q.primary_resets_at || 0);
+      const sEpoch = Number(q.secondary_resets_at || 0);
+      const laterLocal = sEpoch >= pEpoch ? (sLocal || pLocal) : (pLocal || sLocal);
+      return laterLocal && laterLocal !== 'unknown' ? `恢复可用时间 ${laterLocal}` : '';
+    }
+    if (sEx && !pEx) {
+      const winName = fmtWindowTitle(q.secondary_window_mins, '7d 周额度');
+      const target = sLocal && sLocal !== 'unknown' ? sLocal : nextLocal;
+      return target && target !== 'unknown' ? `${winName}重置 ${target}` : '';
+    }
+    if (pEx) {
+      const winName = fmtWindowTitle(q.primary_window_mins, '5h 额度');
+      const target = pLocal && pLocal !== 'unknown' ? pLocal : nextLocal;
+      return target && target !== 'unknown' ? `${winName}重置 ${target}` : '';
+    }
+    const defReset = pLocal && pLocal !== 'unknown' ? pLocal : nextLocal;
+    return defReset && defReset !== 'unknown' ? `下次重置 ${defReset}` : '';
+  }
+
   function renderQuota(force = false) {
     const q = selectQuotaBucketForDisplay(state.quota);
     const isRunning = Boolean(state.activeTurn);
+    const alertKey = computeQuotaAlertKey(q);
+    if (!alertKey && state.dismissedQuotaAlertKey) {
+      state.dismissedQuotaAlertKey = '';
+    }
     const sig = JSON.stringify([
       q ? q.checked_at : 0,
       q ? q.account_fp : '',
@@ -1113,27 +1677,38 @@
       q ? q.direct_clean : null,
       q ? q.primary_used_percent : null,
       q ? q.secondary_used_percent : null,
+      state.authSwitched,
+      state.quotaStale,
       state.refreshError,
       state.refreshNotice,
       state.quotaDrawerOpen,
+      state.dismissedQuotaAlertKey,
       isRunning,
     ]);
     if (!force && sig === state.quotaSig) return;
     state.quotaSig = sig;
 
-    els.acctToggle.classList.toggle('active', state.quotaDrawerOpen);
-
     if (!q) {
-      els.statusDot.className = isRunning ? 'conn-dot running' : 'conn-dot';
+      const showNoQ = Boolean(
+        state.quotaDrawerOpen || (alertKey && state.dismissedQuotaAlertKey !== alertKey)
+      );
+      els.acctToggle.classList.toggle('active', showNoQ);
+      els.acctToggle.setAttribute('aria-expanded', String(showNoQ));
+      els.statusDot.className = isRunning || state.authSwitched ? 'conn-dot running' : 'conn-dot';
       els.directBadge.className = 'direct-tag';
-      els.directBadge.textContent = '待检测';
-      els.acctShort.textContent = '账号额度';
+      els.directBadge.textContent = state.authSwitched ? '同步中' : '待检测';
+      els.acctShort.textContent = state.authSwitched ? '账号已切换，同步中…' : '账号额度';
       els.miniPct.textContent = '--%';
       setBar(els.miniFill, null, null);
-      els.acctFull.textContent = '尚未读取账号额度';
-      els.resetLabel.textContent = state.refreshError || state.refreshNotice || '点击刷新读取实时官方额度';
+      setBar(els.q5Fill, els.q5Val, null);
+      setBar(els.q7Fill, els.q7Val, null);
+      els.acctFull.textContent = state.authSwitched ? '检测到 Codex 账号已切换' : '尚未读取账号额度';
+      els.resetLabel.textContent =
+        state.refreshError ||
+        state.refreshNotice ||
+        (state.authSwitched ? '正在自动拉取新账号实时额度…' : '点击刷新读取实时官方额度');
       els.resetLabel.className = state.refreshError ? 'pop-sub err-text' : 'pop-sub';
-      els.quotaDrawer.classList.toggle('hidden', !state.quotaDrawerOpen && !state.refreshError);
+      els.quotaDrawer.classList.toggle('hidden', !showNoQ);
       return;
     }
 
@@ -1173,7 +1748,6 @@
     els.q5Title.textContent = fmtWindowTitle(q.primary_window_mins, '5h 额度');
     els.q7Title.textContent = fmtWindowTitle(q.secondary_window_mins, '7d 周额度');
 
-    const resetShort = String(q.primary_resets_local || q.next_reset_local || '').replace(/\s+[+-]\d{4}$/, '');
     if (state.refreshError) {
       els.resetLabel.textContent = `提示: ${state.refreshError.slice(0, 60)}`;
       els.resetLabel.className = 'pop-sub err-text';
@@ -1181,24 +1755,26 @@
       els.resetLabel.textContent = state.refreshNotice;
       els.resetLabel.className = 'pop-sub warn-text';
     } else {
-      els.resetLabel.textContent = resetShort && resetShort !== 'unknown' ? `下次重置 ${resetShort}` : '';
+      els.resetLabel.textContent = formatQuotaResetDisplay(q);
       els.resetLabel.className = 'pop-sub';
     }
 
     setBar(els.q5Fill, els.q5Val, q.primary_used_percent);
     setBar(els.q7Fill, els.q7Val, q.secondary_used_percent);
 
-    const autoAlert = exhausted || Boolean(state.refreshError) || (pPct !== null && pPct >= 90);
-    els.quotaDrawer.classList.toggle('hidden', !(state.quotaDrawerOpen || autoAlert));
-    els.acctToggle.setAttribute('aria-expanded', String(state.quotaDrawerOpen || autoAlert));
+    const autoAlert = Boolean(alertKey && state.dismissedQuotaAlertKey !== alertKey);
+    const shouldShowDrawer = Boolean(state.quotaDrawerOpen || autoAlert);
+    els.acctToggle.classList.toggle('active', shouldShowDrawer);
+    els.quotaDrawer.classList.toggle('hidden', !shouldShowDrawer);
+    els.acctToggle.setAttribute('aria-expanded', String(shouldShowDrawer));
   }
 
   function matchesMode(session, filter) {
     if (filter === 'archived') return Boolean(session.archived);
     if (session.archived) return false;
     if (filter === 'all') return true;
-    if (Array.isArray(session.modesPresent) && session.modesPresent.includes(filter)) {
-      return true;
+    if (Array.isArray(session.modesPresent) && session.modesPresent.length > 0) {
+      return session.modesPresent.includes(filter);
     }
     if (filter === 'discuss') return session.mode === 'discuss' || session.mode === 'plan-audit' || session.mode === 'resume';
     return session.mode === filter;
@@ -1284,10 +1860,33 @@
     return { cls: '', label: '' };
   }
 
+  function resetFilters() {
+    state.modeFilter = 'all';
+    state.searchQuery = '';
+    state.searchOpen = false;
+    if (els.searchInput) els.searchInput.value = '';
+    if (els.modeTabs) {
+      for (const el of els.modeTabs.querySelectorAll('.filter-tab')) {
+        el.classList.toggle('active', (el.getAttribute('data-mode') || 'all') === 'all');
+      }
+    }
+    renderSettings(true);
+    renderList(true);
+    renderActiveState(true);
+    renderDetail(true);
+  }
+
   function renderList(force = false) {
     const activeCount = state.sessions.filter((s) => !s.archived).length;
     const archivedCount = state.sessions.filter((s) => s.archived).length;
+    const discussCount = state.sessions.filter((s) => matchesMode(s, 'discuss')).length;
+    const runCount = state.sessions.filter((s) => matchesMode(s, 'run')).length;
+    const reviewCount = state.sessions.filter((s) => matchesMode(s, 'review')).length;
+
     els.cntAll.textContent = String(activeCount);
+    if (els.cntDiscuss) els.cntDiscuss.textContent = discussCount > 0 ? String(discussCount) : '';
+    if (els.cntRun) els.cntRun.textContent = runCount > 0 ? String(runCount) : '';
+    if (els.cntReview) els.cntReview.textContent = reviewCount > 0 ? String(reviewCount) : '';
     els.cntArch.textContent = String(archivedCount);
     els.tabArchived.classList.toggle('hidden', archivedCount === 0 && state.modeFilter !== 'archived');
 
@@ -1305,9 +1904,11 @@
       state.selectedRootId = list[0].rootSessionId;
     }
 
+    const hasFilter = state.modeFilter !== 'all' || Boolean(state.searchQuery);
     const sig = JSON.stringify([
       state.selectedRootId,
       state.modeFilter,
+      state.searchQuery,
       list.map((s) => [
         s.rootSessionId,
         s.updatedAt,
@@ -1326,8 +1927,10 @@
     state.listSig = sig;
 
     if (list.length === 0) {
-      els.sessionList.innerHTML =
-        '<div class="empty-state" style="padding:26px 8px"><p class="empty-sub">无匹配议题</p></div>';
+      const resetBtn = hasFilter && state.sessions.length > 0
+        ? '<button type="button" class="btn-quiet" data-reset-filter="1" style="margin-top:8px">重置筛选</button>'
+        : '';
+      els.sessionList.innerHTML = `<div class="empty-state" style="padding:26px 8px"><p class="empty-sub">无匹配议题</p>${resetBtn}</div>`;
       return;
     }
 
@@ -1629,7 +2232,10 @@
       <section class="${cls}" id="result-hero-anchor" data-nav-anchor="result-hero-anchor">
         <div class="verdict-head">
           <span class="verdict-label">${isPending ? '' : ICONS.check}<span>${esc(badgeText)}</span></span>
-          <span class="muted num" style="font-size:11px">${esc(fmtShortTime(c.isoTime))}</span>
+          <span class="verdict-head-right">
+            <button type="button" class="btn-copy-ico" data-copy-verdict="1" title="复制结论全文" aria-label="复制结论全文">${ICONS.copy}</button>
+            <span class="muted num" style="font-size:11px">${esc(fmtShortTime(c.isoTime))}</span>
+          </span>
         </div>
         <div class="verdict-body">${bodyHtml}</div>
       </section>
@@ -1735,9 +2341,9 @@
         const pLeft = activePill.offsetLeft - pillsEl.offsetLeft;
         const pRight = pLeft + activePill.offsetWidth;
         if (pLeft < pillsEl.scrollLeft + 6) {
-          pillsEl.scrollTo({ left: Math.max(0, pLeft - 10), behavior: 'smooth' });
+          pillsEl.scrollTo({ left: Math.max(0, pLeft - 10), behavior: preferredScrollBehavior() });
         } else if (pRight > pillsEl.scrollLeft + pillsEl.clientWidth - 6) {
-          pillsEl.scrollTo({ left: pRight - pillsEl.clientWidth + 10, behavior: 'smooth' });
+          pillsEl.scrollTo({ left: pRight - pillsEl.clientWidth + 10, behavior: preferredScrollBehavior() });
         }
       }
     }
@@ -1802,7 +2408,7 @@
     const paneRect = els.detailPane.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
     const nextTop = Math.max(0, els.detailPane.scrollTop + (targetRect.top - paneRect.top) - barHeight - 8);
-    els.detailPane.scrollTo({ top: nextTop, behavior: 'smooth' });
+    els.detailPane.scrollTo({ top: nextTop, behavior: preferredScrollBehavior() });
     scheduleStickySync();
   }
 
@@ -1815,6 +2421,7 @@
     const completedTurns = session ? session.turns.filter((t) => !t.isLive) : [];
     const liveTurn = session ? session.turns.find((t) => t.isLive) : null;
     const topoExp = session ? isTopologyExpanded(session) : false;
+    const batchTargets = session ? getBatchArchivableSessions(state.sessions, session.rootSessionId) : [];
     const structureSig = session
       ? [
           session.rootSessionId,
@@ -1831,8 +2438,9 @@
           topoExp,
           state.techInfoOpen,
           state.menuOpen,
+          batchTargets.length,
         ].join('|')
-      : 'empty';
+      : `empty:${state.sessions.length}:${state.modeFilter}:${state.searchQuery}`;
 
     if (!force && structureSig === state.detailSig) {
       if (session && liveTurn) {
@@ -1842,9 +2450,9 @@
         if (liveActEl) liveActEl.textContent = liveTurn.liveActivity || 'GPT 正在处理任务…';
         const livePartEl = els.detailHistory.querySelector('[data-live-partial]');
         if (livePartEl) {
-          const nextLen = String((liveTurn.partialResponse || '').length);
-          if (livePartEl.getAttribute('data-len') !== nextLen) {
-            livePartEl.setAttribute('data-len', nextLen);
+          const nextSig = String(liveTurn.partialSig || (liveTurn.partialResponse || '').length);
+          if (livePartEl.getAttribute('data-sig') !== nextSig) {
+            livePartEl.setAttribute('data-sig', nextSig);
             livePartEl.innerHTML = liveTurn.partialResponse ? renderMarkdown(liveTurn.partialResponse) : '';
             scheduleStickySync();
           }
@@ -1856,10 +2464,14 @@
     state.stickySpeakerSig = '';
 
     if (!session) {
+      const hasFilter = state.modeFilter !== 'all' || Boolean(state.searchQuery);
+      const resetBtn = hasFilter && state.sessions.length > 0
+        ? '<div style="margin-top:10px"><button type="button" class="btn-quiet" data-reset-filter="1">重置筛选条件</button></div>'
+        : '';
       els.detailHistory.innerHTML =
         state.sessions.length === 0
           ? '<div class="empty-state"><p class="empty-title">当前会话暂无议会记录</p><p class="empty-sub">交互记录与当前会话独立绑定。在对话中输入 /model-council（或提到“与 GPT 讨论”），触发双模型协同后记录将实时呈现在这里。</p></div>'
-          : '<div class="empty-state"><p class="empty-title">暂无选中的议题</p><p class="empty-sub">从左侧选择一条讨论，或清空筛选条件查看本会话历史记录。</p></div>';
+          : `<div class="empty-state"><p class="empty-title">暂无匹配的议题</p><p class="empty-sub">当前筛选条件下没有议题记录，可从左侧切换分类或一键重置筛选。</p>${resetBtn}</div>`;
       return;
     }
 
@@ -1888,12 +2500,18 @@
     const menuHtml = state.menuOpen
       ? `
         <div class="action-menu" role="menu">
+          <button type="button" class="menu-item" data-session-act="copy_brief">复制完整议题纪要 (Markdown)</button>
           ${
             canManage
               ? session.archived
                 ? '<button type="button" class="menu-item" data-session-act="unarchive">取消归档（同步 Codex）</button>'
                 : '<button type="button" class="menu-item" data-session-act="archive">归档此议题（同步 Codex）</button>'
               : '<button type="button" class="menu-item" disabled>议题进行中，完成后可归档</button>'
+          }
+          ${
+            batchTargets.length > 0 && state.modeFilter !== 'archived'
+              ? `<button type="button" class="menu-item" data-session-act="batch_archive_settled">归档其余已结项议题（${batchTargets.length}）</button>`
+              : ''
           }
           ${
             canManage
@@ -1991,7 +2609,7 @@
                 <div class="speaker-line">
                   ${speakerMeta('gpt', gptMono, gptName, gptEffort)}
                 </div>
-                <div class="msg-body" data-live-partial data-len="${(t.partialResponse || '').length}">${partialHtml}</div>
+                <div class="msg-body" data-live-partial data-sig="${esc(t.partialSig || (t.partialResponse || '').length)}">${partialHtml}</div>
                 <p class="muted" style="margin:7px 0 0;display:flex;align-items:center;gap:7px;font-size:12px">
                   <span class="live-pulse"></span>
                   <span data-live-activity>${esc(t.liveActivity || 'GPT 正在处理任务…')}</span>
@@ -2016,7 +2634,8 @@
                 : '本轮异常中断';
           const noteText = hasResponse ? `${baseNote}，以下是已收到的部分回复` : baseNote;
           const canResume = t.status !== 'quota_exhausted' && /^[0-9a-f-]{36}$/i.test(String(t.sessionId || ''));
-          const resumeCmd = `python3 "$COUNCIL_PY" resume --session ${t.sessionId} "接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"`;
+          const cliBase = state.cliPrefix || 'python3 council_dispatch.py';
+          const resumeCmd = `${cliBase} resume --session ${t.sessionId} "接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"`;
           const errDetKey = `err:${turnKeyBase}`;
           const errOpen = state.openDetailsKeys.has(errDetKey) ? ' open' : '';
           failNoteHtml = `
@@ -2147,6 +2766,7 @@
 
   function resetConversationScopedState(nextConvId) {
     state.conversationId = nextConvId;
+    state.convEpoch += 1;
     state.etag = '';
     state.sessions = [];
     state.activeTurn = null;
@@ -2159,6 +2779,7 @@
     state.menuOpen = false;
     state.techInfoOpen = false;
     state.pendingConfirm = null;
+    showOpToast('', 'ok', 0);
     state.refreshError = '';
     state.refreshNotice = '';
     state.modeFilter = 'all';
@@ -2177,6 +2798,53 @@
     renderList(true);
     renderActiveState(true);
     renderDetail(true);
+  }
+
+  const quotaAutoRefresh = createQuotaAutoRefreshController({
+    isHidden: isPaneHidden,
+    getAuthSig: () => state.authSig,
+    requestRefresh: async (targetModel) => {
+      const res = await apiFetch('/api/refresh-quota', {
+        method: 'POST',
+        body: JSON.stringify(targetModel ? { model: targetModel } : {}),
+      });
+      if (!res || !res.ok) {
+        return { ok: false, error: res ? `HTTP ${res.status}` : '请求异常' };
+      }
+      return await res.json();
+    },
+    onApplied: (data, { status, authSig }) => {
+      if (authSig && state.authSig && authSig !== state.authSig) return;
+      if (status === 'ok') {
+        state.refreshError = '';
+        state.refreshNotice = '';
+        if (isQuotaValidForAuth(data.quota, state.authSig)) {
+          state.quota = data.quota;
+          state.quotaStale = false;
+          state.authSwitched = false;
+        }
+        renderSettings(true);
+        renderQuota(true);
+        void pollState(false);
+      } else if (status === 'busy') {
+        state.refreshNotice = String(data.notice || '正在执行协同任务，待完成后自动同步额度');
+        if (isQuotaValidForAuth(data.quota, state.authSig)) {
+          state.quota = data.quota;
+        }
+        renderQuota(true);
+      }
+    },
+  });
+
+  function maybeScheduleVisibleQuotaSync() {
+    if (isPaneHidden() || !state.quotaStale || !state.authSig || state.authSig === 'missing') return;
+    const targetModel =
+      state.settings && state.settings.strategy === 'fixed' ? state.settings.fixed_model : '';
+    void quotaAutoRefresh.maybeRefresh({
+      authSig: state.authSig,
+      quotaStale: state.quotaStale,
+      targetModel,
+    });
   }
 
   const pollScheduler = createBoardPollScheduler({
@@ -2208,7 +2876,20 @@
       ) {
         return { reloaded: false, changed: false };
       }
+      if (typeof data.authSig === 'string') {
+        state.authSig = data.authSig;
+      }
+      if (typeof data.quotaStale === 'boolean') {
+        state.quotaStale = data.quotaStale;
+      }
+      if (typeof data.authSwitched === 'boolean') {
+        state.authSwitched = data.authSwitched;
+      }
+      if (typeof data.cliPrefix === 'string' && data.cliPrefix) {
+        state.cliPrefix = data.cliPrefix;
+      }
       if (data.unchanged) {
+        maybeScheduleVisibleQuotaSync();
         return { reloaded: false, changed: false };
       }
 
@@ -2247,6 +2928,7 @@
       renderActiveState(force);
       renderQuota(force);
       renderDetail(force);
+      maybeScheduleVisibleQuotaSync();
       return { reloaded: false, changed: true };
     },
   });
@@ -2256,8 +2938,17 @@
   }
 
   els.acctToggle.addEventListener('click', () => {
-    state.quotaDrawerOpen = !state.quotaDrawerOpen;
-    if (state.quotaDrawerOpen) state.settingsDrawerOpen = false;
+    const q = selectQuotaBucketForDisplay(state.quota);
+    const alertKey = computeQuotaAlertKey(q);
+    const isCurrentlyShown = !els.quotaDrawer.classList.contains('hidden');
+    if (isCurrentlyShown) {
+      state.quotaDrawerOpen = false;
+      if (alertKey) state.dismissedQuotaAlertKey = alertKey;
+    } else {
+      state.quotaDrawerOpen = true;
+      state.dismissedQuotaAlertKey = '';
+      state.settingsDrawerOpen = false;
+    }
     renderSettings(true);
     renderQuota(true);
   });
@@ -2326,29 +3017,42 @@
     });
   }
 
+  if (els.opToast) {
+    els.opToast.addEventListener('click', (e) => {
+      if (e.target.closest('#btn-toast-close')) {
+        showOpToast('', 'ok', 0);
+      }
+    });
+  }
+
   els.activeBanner.addEventListener('click', async (e) => {
     const cancelBtn = e.target.closest('#btn-cancel-active');
     if (cancelBtn) {
       e.stopPropagation();
       cancelBtn.disabled = true;
       cancelBtn.textContent = '终止中…';
+      const reqConv = currentConversationId();
+      const reqEpoch = state.convEpoch;
       try {
         const did = cancelBtn.getAttribute('data-dispatch-id') || '';
         const res = await apiFetch('/api/cancel-active', {
           method: 'POST',
-          body: JSON.stringify({ dispatchId: did, conversationId: currentConversationId() }),
+          body: JSON.stringify({ dispatchId: did, conversationId: reqConv }),
         });
         const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
+        if (state.convEpoch !== reqEpoch || currentConversationId() !== reqConv) return;
         if (!data.ok) {
-          state.refreshError = data.error || '终止失败';
-          renderQuota(true);
+          showOpToast(data.error || '终止失败', 'error', 5000);
+        } else {
+          showOpToast('已发送终止信号，正在保存当前进度并释放锁…', 'ok', 3500);
         }
         pollScheduler.scheduleTransient('cancel-refresh', () => void pollState(true), 450, {
           forcePollOnHide: true,
         });
       } catch {
-        state.refreshError = '终止请求异常';
-        renderQuota(true);
+        if (state.convEpoch === reqEpoch && currentConversationId() === reqConv) {
+          showOpToast('终止请求异常', 'error', 5000);
+        }
       }
       return;
     }
@@ -2368,6 +3072,10 @@
   });
 
   els.sessionList.addEventListener('click', (e) => {
+    if (e.target.closest('[data-reset-filter]')) {
+      resetFilters();
+      return;
+    }
     const btn = e.target.closest('.session-item');
     if (!btn) return;
     const clickedRoot = btn.getAttribute('data-root-id');
@@ -2443,23 +3151,98 @@
     ro.observe(els.detailHistory);
   }
 
-  async function executeSessionAction(sessionId, action, confirmDelete = false) {
-    const res = await apiFetch('/api/session-action', {
-      method: 'POST',
-      body: JSON.stringify({ sessionId, action, confirmDelete, conversationId: currentConversationId() }),
-    });
-    const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
-    if (!data.ok) {
-      state.refreshError = data.error || '会话操作失败';
+  async function executeSessionAction(sessionOrIds, action, confirmDelete = false, extraOpts = null) {
+    const reqConv = currentConversationId();
+    const reqEpoch = state.convEpoch;
+    const isBatch = Array.isArray(sessionOrIds);
+    const onlySettled = Boolean(extraOpts && extraOpts.onlySettled);
+    const body = isBatch
+      ? { sessionIds: sessionOrIds, action, confirmDelete, onlySettled, conversationId: reqConv }
+      : { sessionId: sessionOrIds, action, confirmDelete, conversationId: reqConv };
+    try {
+      const res = await apiFetch('/api/session-action', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
+      if (state.convEpoch !== reqEpoch || currentConversationId() !== reqConv) return;
+      if (!data.ok) {
+        showOpToast(data.error || '会话操作失败', data.busy ? 'warn' : 'error', 5200);
+        if (isBatch && data.succeededCount > 0) {
+          await pollState(true);
+        }
+        return;
+      }
+      state.menuOpen = false;
+      state.pendingConfirm = null;
+      if (isBatch) {
+        const cnt = data.succeededCount || sessionOrIds.length;
+        showOpToast(`已批量归档 ${cnt} 条已结项议题`, 'ok', 3600);
+      } else {
+        if (
+          action === 'remove_local' ||
+          action === 'delete_both' ||
+          (action === 'archive' && state.modeFilter !== 'archived')
+        ) {
+          if (state.selectedRootId === sessionOrIds) {
+            state.selectedRootId = null;
+          }
+        }
+        const msgMap = {
+          archive: '议题已归档（已同步 Codex）',
+          unarchive: '已取消归档（已同步 Codex）',
+          remove_local: '已移除本地面板记录',
+        };
+        if (msgMap[action]) showOpToast(msgMap[action], 'ok', 3200);
+      }
+      await pollState(true);
+    } catch {
+      if (state.convEpoch === reqEpoch && currentConversationId() === reqConv) {
+        showOpToast('会话操作请求异常', 'error', 5000);
+      }
+    }
+  }
+
+  function closeTopmostTransientLayer() {
+    if (state.menuOpen) {
+      state.menuOpen = false;
+      renderDetail(true);
+      return true;
+    }
+    if (state.pendingConfirm) {
+      state.pendingConfirm = null;
+      renderActionConfirm();
+      return true;
+    }
+    if (state.settingsDrawerOpen) {
+      state.settingsDrawerOpen = false;
+      renderSettings(true);
+      return true;
+    }
+    const quotaVisible = els.quotaDrawer && !els.quotaDrawer.classList.contains('hidden');
+    if (state.quotaDrawerOpen || quotaVisible) {
+      state.quotaDrawerOpen = false;
+      const q = selectQuotaBucketForDisplay(state.quota);
+      const alertKey = computeQuotaAlertKey(q);
+      if (alertKey) state.dismissedQuotaAlertKey = alertKey;
       renderQuota(true);
-      return;
+      return true;
     }
-    state.menuOpen = false;
-    state.pendingConfirm = null;
-    if (action === 'remove_local' || action === 'delete_both' || (action === 'archive' && state.modeFilter !== 'archived')) {
-      state.selectedRootId = null;
+    if (state.techInfoOpen) {
+      state.techInfoOpen = false;
+      renderDetail(true);
+      return true;
     }
-    await pollState(true);
+    if (state.searchOpen || state.searchQuery) {
+      state.searchQuery = '';
+      state.searchOpen = false;
+      if (els.searchInput) els.searchInput.value = '';
+      renderSettings(true);
+      renderList(true);
+      renderDetail(true);
+      return true;
+    }
+    return false;
   }
 
   document.addEventListener('click', (e) => {
@@ -2467,15 +3250,60 @@
       state.menuOpen = false;
       renderDetail(true);
     }
+    if (
+      state.settingsDrawerOpen &&
+      !e.target.closest('#settings-drawer') &&
+      !e.target.closest('#btn-settings-toggle')
+    ) {
+      state.settingsDrawerOpen = false;
+      renderSettings(true);
+    }
+    const quotaVisible = els.quotaDrawer && !els.quotaDrawer.classList.contains('hidden');
+    if (
+      quotaVisible &&
+      !e.target.closest('#quota-drawer') &&
+      !e.target.closest('#acct-toggle')
+    ) {
+      state.quotaDrawerOpen = false;
+      const q = selectQuotaBucketForDisplay(state.quota);
+      const alertKey = computeQuotaAlertKey(q);
+      if (alertKey) state.dismissedQuotaAlertKey = alertKey;
+      renderQuota(true);
+    }
   });
 
+  function copyTextToClipboard(text, feedbackBtn) {
+    if (!text || !navigator.clipboard || !navigator.clipboard.writeText) return;
+    const reqEpoch = state.convEpoch;
+    navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        if (state.convEpoch !== reqEpoch) return;
+        if (feedbackBtn) {
+          triggerCopyFeedback(feedbackBtn, (k, fn, ms, opts) =>
+            pollScheduler.scheduleTransient(k, fn, ms, opts)
+          );
+        }
+      })
+      .catch(() => {
+        if (state.convEpoch === reqEpoch) {
+          showOpToast('复制到剪贴板失败', 'warn', 3000);
+        }
+      });
+  }
+
   els.detailPane.addEventListener('click', (e) => {
+    if (e.target.closest('[data-reset-filter]')) {
+      resetFilters();
+      return;
+    }
+
     const edgeBtn = e.target.closest('[data-scroll-edge]');
     if (edgeBtn) {
       const dir = edgeBtn.getAttribute('data-scroll-edge');
       els.detailPane.scrollTo({
         top: dir === 'top' ? 0 : els.detailPane.scrollHeight,
-        behavior: 'smooth',
+        behavior: preferredScrollBehavior(),
       });
       return;
     }
@@ -2483,6 +3311,23 @@
     const jumpBtn = e.target.closest('[data-jump-id]');
     if (jumpBtn) {
       jumpToDetailAnchor(jumpBtn.getAttribute('data-jump-id'));
+      return;
+    }
+
+    const codeCopyBtn = e.target.closest('.btn-code-copy');
+    if (codeCopyBtn) {
+      const block = codeCopyBtn.closest('.code-block');
+      const codeEl = block ? block.querySelector('pre > code') : null;
+      const codeTxt = codeEl ? codeEl.textContent || '' : '';
+      copyTextToClipboard(codeTxt, codeCopyBtn);
+      return;
+    }
+
+    const verdictCopyBtn = e.target.closest('[data-copy-verdict]');
+    if (verdictCopyBtn) {
+      const cur = state.sessions.find((s) => s.rootSessionId === state.selectedRootId);
+      const vTxt = cur && cur.activeConclusion ? cur.activeConclusion.text || '' : '';
+      copyTextToClipboard(vTxt, verdictCopyBtn);
       return;
     }
 
@@ -2514,7 +3359,7 @@
     if (e.target.closest('#btn-confirm-del')) {
       const pc = state.pendingConfirm;
       if (pc) {
-        executeSessionAction(pc.rootSessionId, 'remove_local', false);
+        void executeSessionAction(pc.rootSessionId, 'remove_local', false);
       }
       return;
     }
@@ -2525,12 +3370,37 @@
       const cur = state.sessions.find((s) => s.rootSessionId === state.selectedRootId);
       if (!cur) return;
       state.menuOpen = false;
-      if (act === 'ask_remove_local') {
+      if (act === 'copy_brief') {
+        renderDetail(true);
+        const briefMd = buildSessionMarkdownBrief(cur);
+        const reqEpoch = state.convEpoch;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard
+            .writeText(briefMd)
+            .then(() => {
+              if (state.convEpoch === reqEpoch) showOpToast('已复制完整议题纪要 (Markdown)', 'ok', 3200);
+            })
+            .catch(() => {
+              if (state.convEpoch === reqEpoch) showOpToast('复制纪要失败', 'warn', 3200);
+            });
+        }
+      } else if (act === 'batch_archive_settled') {
+        renderDetail(true);
+        const targets = getBatchArchivableSessions(state.sessions, cur.rootSessionId);
+        if (targets.length > 0) {
+          void executeSessionAction(
+            targets.map((s) => s.rootSessionId),
+            'archive',
+            false,
+            { onlySettled: true }
+          );
+        }
+      } else if (act === 'ask_remove_local') {
         const { cleanTitle } = parseCleanTitle(cur.title, cur.mode);
         state.pendingConfirm = { rootSessionId: cur.rootSessionId, cleanTitle };
         renderDetail(true);
       } else {
-        executeSessionAction(cur.rootSessionId, act, false);
+        void executeSessionAction(cur.rootSessionId, act, false);
       }
       return;
     }
@@ -2538,15 +3408,7 @@
     const rawCopyBtn = e.target.closest('[data-copy-text]');
     if (rawCopyBtn) {
       const txt = rawCopyBtn.getAttribute('data-copy-text') || '';
-      const orig = rawCopyBtn.textContent;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(txt).then(() => {
-          rawCopyBtn.textContent = '已复制';
-          pollScheduler.scheduleTransient('raw-copy-reset', () => {
-            rawCopyBtn.textContent = orig;
-          }, 1100);
-        });
-      }
+      copyTextToClipboard(txt, rawCopyBtn);
       return;
     }
 
@@ -2557,16 +3419,7 @@
     const field = copyBtn.getAttribute('data-field');
     const turn = session && Array.isArray(session.turns) ? session.turns[tIdx] : null;
     const text = turn ? (field === 'prompt' ? turn.prompt : turn.response || turn.error || '') : '';
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => {
-        copyBtn.innerHTML = ICONS.check;
-        copyBtn.classList.add('copied');
-        pollScheduler.scheduleTransient(`turn-copy-${tIdx}-${field}`, () => {
-          copyBtn.innerHTML = ICONS.copy;
-          copyBtn.classList.remove('copied');
-        }, 1200);
-      });
-    }
+    copyTextToClipboard(text, copyBtn);
   });
 
   els.modeTabs.addEventListener('click', (e) => {
@@ -2588,21 +3441,12 @@
     renderDetail(true);
   });
 
-  els.searchInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      state.searchQuery = '';
-      state.searchOpen = false;
-      els.searchInput.value = '';
-      renderSettings(true);
-      renderList(true);
-      renderDetail(true);
-    }
-  });
-
   els.btnRefresh.addEventListener('click', async () => {
     els.btnRefresh.disabled = true;
     const orig = els.btnRefresh.textContent;
     els.btnRefresh.textContent = '刷新中…';
+    const manualAuthSig = state.authSig;
+    quotaAutoRefresh.bumpGeneration();
     try {
       const targetModel =
         state.settings && state.settings.strategy === 'fixed' ? state.settings.fixed_model : '';
@@ -2612,14 +3456,23 @@
       });
       if (res.ok) {
         const data = await res.json();
+        if (manualAuthSig && data.authSig && data.authSig !== state.authSig && state.authSig !== manualAuthSig) {
+          return;
+        }
+        const freshValidQuota = isQuotaValidForAuth(data.quota, state.authSig) ? data.quota : null;
         if (data.ok === false) {
           state.refreshError = String(data.error || '刷新失败');
           state.refreshNotice = '';
         } else {
           state.refreshError = '';
           state.refreshNotice = data.busy || data.throttled ? String(data.notice || '') : '';
+          if (!data.busy && freshValidQuota) {
+            state.quotaStale = false;
+            state.authSwitched = false;
+          }
         }
-        if (data.quota) state.quota = data.quota;
+        if (freshValidQuota) state.quota = freshValidQuota;
+        state.dismissedQuotaAlertKey = '';
         renderSettings(true);
         renderQuota(true);
         await pollState(false);
@@ -2633,6 +3486,74 @@
     } finally {
       els.btnRefresh.disabled = false;
       els.btnRefresh.textContent = orig;
+    }
+  });
+
+  function selectAdjacentTopic(delta) {
+    const list = filteredSessions();
+    if (list.length === 0) return false;
+    const curIdx = list.findIndex((s) => s.rootSessionId === state.selectedRootId);
+    const nextIdx =
+      curIdx === -1 ? 0 : Math.min(list.length - 1, Math.max(0, curIdx + delta));
+    if (nextIdx === curIdx) return false;
+    const target = list[nextIdx];
+    const isTopSession = state.sessions[0] && state.sessions[0].rootSessionId === target.rootSessionId;
+    state.selectedRootId = target.rootSessionId;
+    state.userReadingHistory = !isTopSession;
+    state.menuOpen = false;
+    state.pendingConfirm = null;
+    const liveGroup = state.activeTurn
+      ? state.sessions.find((s) => s.liveDispatchId === state.activeTurn.dispatchId)
+      : null;
+    state.followingDispatchId =
+      liveGroup && liveGroup.rootSessionId === target.rootSessionId ? state.activeTurn.dispatchId : '';
+    renderList(true);
+    renderActiveState(true);
+    renderDetail(true);
+    if (els.detailPane) {
+      els.detailPane.scrollTop = 0;
+      scheduleStickySync();
+    }
+    const itemBtn = Array.from(els.sessionList.querySelectorAll('.session-item')).find(
+      (el) => el.getAttribute('data-root-id') === target.rootSessionId
+    );
+    if (itemBtn) {
+      itemBtn.focus({ preventScroll: true });
+      itemBtn.scrollIntoView({ block: 'nearest' });
+    }
+    return true;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    pollScheduler.noteUserInteraction();
+    const target = e.target;
+    const tag = target && target.tagName ? target.tagName.toUpperCase() : '';
+    const inEditable =
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      Boolean(target && target.isContentEditable);
+
+    if (e.key === 'Escape') {
+      if (closeTopmostTransientLayer()) {
+        e.preventDefault();
+      }
+      return;
+    }
+    if (inEditable || e.metaKey || e.ctrlKey) return;
+
+    if (e.key === '/' && !e.altKey) {
+      e.preventDefault();
+      state.searchOpen = true;
+      renderSettings(true);
+      pollScheduler.scheduleTransient('search-focus', () => els.searchInput && els.searchInput.focus(), 20);
+      return;
+    }
+
+    const inSidebar = Boolean(target && target.closest && target.closest('#sidebar'));
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && (inSidebar || e.altKey)) {
+      const moved = selectAdjacentTopic(e.key === 'ArrowUp' ? -1 : 1);
+      if (moved) e.preventDefault();
     }
   });
 
@@ -2657,13 +3578,6 @@
   });
   document.addEventListener(
     'pointerdown',
-    () => {
-      pollScheduler.noteUserInteraction();
-    },
-    { passive: true }
-  );
-  document.addEventListener(
-    'keydown',
     () => {
       pollScheduler.noteUserInteraction();
     },

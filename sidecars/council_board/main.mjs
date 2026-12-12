@@ -1,19 +1,29 @@
 /**
- * ModelCouncil Board (模型议会 v4.0.0) — In-Antigravity Minimalist Sidecar Backend.
+ * ModelCouncil Board (模型议会 v4.5.0) — In-Antigravity Minimalist Sidecar Backend.
  */
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const UI_VERSION = '4.4.1';
+const UI_VERSION = '4.5.0';
+const HISTORY_RETENTION_SEC = 30 * 86400;
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
-const CONV_ID_RE = /^[0-9a-fA-F-]{8,}$/;
 const V1_REALM_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const V1_ACTOR_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(?:@[A-Za-z0-9][A-Za-z0-9_.-]{0,63})?$/;
 const V1_LEAF_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
@@ -22,7 +32,7 @@ export function isValidConversationId(id) {
   if (typeof id !== 'string') return false;
   const s = id.trim();
   if (!s) return false;
-  if (CONV_ID_RE.test(s)) return true;
+  if (UUID_RE.test(s)) return true;
   if (!s.startsWith('v1/') || s.includes('..')) return false;
   const parts = s.split('/');
   return parts.length === 4 && V1_REALM_RE.test(parts[1]) && V1_ACTOR_RE.test(parts[2]) && V1_LEAF_RE.test(parts[3]);
@@ -94,9 +104,41 @@ const DISPATCH_SCRIPT = join(
 
 let cachedPythonLauncher = null;
 let lastRefreshAt = 0;
-let inflightRefreshPromise = null;
-let cachedParsedSig = '';
-let cachedParsedResult = null;
+let lastRefreshKey = '';
+const inflightRefreshByKey = new Map();
+
+let cachedHistoryKey = '';
+let cachedHistoryNextExpirySec = Infinity;
+let cachedHistoryData = null;
+let cachedQuotaKey = '';
+let cachedQuotaData = null;
+let cachedSettingsKey = '';
+let cachedSettingsData = null;
+
+function invalidateRuntimeCaches() {
+  cachedHistoryKey = '';
+  cachedHistoryData = null;
+  cachedHistoryNextExpirySec = Infinity;
+  cachedQuotaKey = '';
+  cachedQuotaData = null;
+  cachedSettingsKey = '';
+  cachedSettingsData = null;
+}
+
+export function resolveCodexAuthPath(env = process.env) {
+  const codexHome = env && env.CODEX_HOME ? resolve(String(env.CODEX_HOME)) : join(homedir(), '.codex');
+  return join(codexHome, 'auth.json');
+}
+
+export function computeCodexAuthSig(env = process.env) {
+  const authPath = resolveCodexAuthPath(env);
+  try {
+    const st = statSync(authPath, { bigint: true });
+    return `${st.mtimeNs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
 
 export function buildCleanChildEnv(baseEnv = process.env) {
   const clean = {};
@@ -108,44 +150,97 @@ export function buildCleanChildEnv(baseEnv = process.env) {
   return clean;
 }
 
+function shellQuoteArg(arg) {
+  const s = String(arg || '');
+  if (!s) return '""';
+  if (/^[A-Za-z0-9_./:-]+$/.test(s)) return s;
+  return `"${s.replace(/(["\\$`])/g, '\\$1')}"`;
+}
+
 export function resolvePythonLauncher() {
   if (cachedPythonLauncher) return cachedPythonLauncher;
-  const candidates = [];
+  const childEnv = buildCleanChildEnv();
+
   if (process.env.PYTHON) {
-    candidates.push({ cmd: process.env.PYTHON, baseArgs: [] });
+    const explicit = { cmd: process.env.PYTHON, baseArgs: [] };
+    try {
+      const res = spawnSync(explicit.cmd, ['--version'], {
+        timeout: 2500,
+        stdio: 'ignore',
+        env: childEnv,
+      });
+      if (res && res.status === 0) {
+        cachedPythonLauncher = explicit;
+        return explicit;
+      }
+    } catch {
+      // fall through to standard discovery
+    }
   }
+
+  const candidates = [];
   if (process.platform === 'win32') {
     candidates.push(
-      { cmd: 'python', baseArgs: [] },
       { cmd: 'py', baseArgs: ['-3'] },
+      { cmd: 'python', baseArgs: [] },
       { cmd: 'python3', baseArgs: [] }
     );
   } else {
     candidates.push(
+      { cmd: 'python3.13', baseArgs: [] },
+      { cmd: 'python3.12', baseArgs: [] },
+      { cmd: 'python3.11', baseArgs: [] },
+      { cmd: 'python3.10', baseArgs: [] },
+      { cmd: '/opt/homebrew/bin/python3', baseArgs: [] },
+      { cmd: '/usr/local/bin/python3', baseArgs: [] },
       { cmd: 'python3', baseArgs: [] },
       { cmd: '/usr/bin/python3', baseArgs: [] },
       { cmd: 'python', baseArgs: [] }
     );
   }
 
-  const childEnv = buildCleanChildEnv();
+  let fallback39 = null;
   for (const cand of candidates) {
     try {
-      const res = spawnSync(cand.cmd, [...cand.baseArgs, '--version'], {
-        timeout: 2500,
-        stdio: 'ignore',
-        env: childEnv,
-      });
+      const res = spawnSync(
+        cand.cmd,
+        [...cand.baseArgs, '-c', 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")'],
+        {
+          timeout: 2500,
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          env: childEnv,
+        }
+      );
       if (res && res.status === 0) {
-        cachedPythonLauncher = cand;
-        return cand;
+        const verStr = String(res.stdout || '').trim();
+        const m = verStr.match(/^(\d+)\.(\d+)/);
+        if (m) {
+          const maj = Number(m[1]);
+          const min = Number(m[2]);
+          if (maj > 3 || (maj === 3 && min >= 10)) {
+            cachedPythonLauncher = cand;
+            return cand;
+          }
+          if (maj === 3 && min >= 9 && !fallback39) {
+            fallback39 = cand;
+          }
+        } else if (!fallback39) {
+          fallback39 = cand;
+        }
       }
     } catch {
       // try next launcher
     }
   }
-  cachedPythonLauncher = candidates[0];
+  cachedPythonLauncher = fallback39 || { cmd: process.platform === 'win32' ? 'python' : 'python3', baseArgs: [] };
   return cachedPythonLauncher;
+}
+
+export function formatDispatchCliPrefix() {
+  const launcher = resolvePythonLauncher();
+  const parts = [launcher.cmd, ...launcher.baseArgs, DISPATCH_SCRIPT];
+  return parts.map(shellQuoteArg).join(' ');
 }
 
 function execDispatchScript(scriptArgs, timeoutMs = 24000) {
@@ -167,8 +262,8 @@ function execDispatchScript(scriptArgs, timeoutMs = 24000) {
 
 function safeStatSig(filePath) {
   try {
-    const s = statSync(filePath);
-    return `${s.size}:${Math.floor(s.mtimeMs)}`;
+    const s = statSync(filePath, { bigint: true });
+    return `${s.size}:${s.mtimeNs}`;
   } catch {
     return '0:0';
   }
@@ -265,34 +360,132 @@ function inferVerdict(turn) {
   return 'agreed';
 }
 
-export function readSessions(quota, paths = resolveDataPaths()) {
+function readDeadRecoveryRecords(paths = resolveDataPaths(), pidCheck = isPidAlive) {
+  if (!paths || !paths.activeDir || !existsSync(paths.activeDir)) return [];
+  const out = [];
+  try {
+    const files = readdirSync(paths.activeDir)
+      .filter((f) => /^recover-[a-zA-Z0-9_-]+\.json$/.test(f))
+      .sort();
+    for (const f of files) {
+      try {
+        const raw = JSON.parse(readFileSync(join(paths.activeDir, f), 'utf-8'));
+        if (!raw || typeof raw !== 'object') continue;
+        const pid = Number(raw.pid || 0);
+        if (pid > 0 && pidCheck(pid)) continue;
+        if (raw.record && typeof raw.record === 'object' && raw.record.session_id) {
+          out.push(raw.record);
+        }
+      } catch {
+        // ignore unreadable recovery file
+      }
+    }
+  } catch {
+    return [];
+  }
+  return out;
+}
+
+function computeRecoverDirSig(paths = resolveDataPaths(), pidCheck = isPidAlive) {
+  if (!paths || !paths.activeDir || !existsSync(paths.activeDir)) return 'none';
+  try {
+    const files = readdirSync(paths.activeDir)
+      .filter((f) => /^recover-[a-zA-Z0-9_-]+\.json$/.test(f))
+      .sort();
+    if (files.length === 0) return 'none';
+    return files
+      .map((f) => {
+        const fp = join(paths.activeDir, f);
+        let alive = 0;
+        try {
+          const raw = JSON.parse(readFileSync(fp, 'utf-8'));
+          alive = raw && raw.pid && pidCheck(Number(raw.pid)) ? 1 : 0;
+        } catch {
+          alive = 0;
+        }
+        return `${f}:${safeStatSig(fp)}:${alive}`;
+      })
+      .join(',');
+  } catch {
+    return 'none';
+  }
+}
+
+export function readSessions(
+  quota,
+  paths = resolveDataPaths(),
+  nowSec = Date.now() / 1000,
+  pidCheck = isPidAlive
+) {
   const knownDispatchIds = new Set();
-  if (!existsSync(paths.historyFile)) {
-    return { sessions: [], allSessions: [], totalTurns: 0, knownDispatchIds };
+  const recoveredRecords = readDeadRecoveryRecords(paths, pidCheck);
+  if (!existsSync(paths.historyFile) && recoveredRecords.length === 0) {
+    return {
+      sessions: [],
+      allSessions: [],
+      totalTurns: 0,
+      knownDispatchIds,
+      nextExpirySec: Infinity,
+    };
   }
   let lines = [];
-  try {
-    lines = readFileSync(paths.historyFile, 'utf-8')
-      .split('\n')
-      .filter((l) => l.trim().length > 0);
-  } catch {
-    return { sessions: [], allSessions: [], totalTurns: 0, knownDispatchIds };
+  if (existsSync(paths.historyFile)) {
+    try {
+      lines = readFileSync(paths.historyFile, 'utf-8')
+        .split('\n')
+        .filter((l) => l.trim().length > 0);
+    } catch {
+      if (recoveredRecords.length === 0) {
+        return {
+          sessions: [],
+          allSessions: [],
+          totalTurns: 0,
+          knownDispatchIds,
+          nextExpirySec: Infinity,
+        };
+      }
+    }
   }
 
+  const cutoffSec = nowSec - HISTORY_RETENTION_SEC;
+  let earliestTsSec = Infinity;
   const turns = [];
   for (const line of lines) {
     try {
       const rec = JSON.parse(line);
       if (rec && typeof rec === 'object') {
-        turns.push(rec);
         if (rec.dispatch_id) {
           knownDispatchIds.add(String(rec.dispatch_id));
         }
+        const recTs = Number(rec.ts);
+        if (Number.isFinite(recTs) && recTs > 0) {
+          if (recTs < cutoffSec) {
+            continue;
+          }
+          if (recTs < earliestTsSec) {
+            earliestTsSec = recTs;
+          }
+        }
+        turns.push(rec);
       }
     } catch {
       // ignore malformed line
     }
   }
+  for (const rRec of recoveredRecords) {
+    const rDid = rRec.dispatch_id ? String(rRec.dispatch_id) : '';
+    if (rDid && knownDispatchIds.has(rDid)) continue;
+    if (rDid) knownDispatchIds.add(rDid);
+    const recTs = Number(rRec.ts);
+    if (Number.isFinite(recTs) && recTs > 0) {
+      if (recTs < cutoffSec) continue;
+      if (recTs < earliestTsSec) earliestTsSec = recTs;
+    }
+    turns.push(rRec);
+  }
+  const nextExpirySec = Number.isFinite(earliestTsSec)
+    ? earliestTsSec + HISTORY_RETENTION_SEC
+    : Infinity;
 
   const parentMap = new Map();
   const explicitRootMap = new Map();
@@ -309,7 +502,13 @@ export function readSessions(quota, paths = resolveDataPaths()) {
     if (sid && rsid) {
       explicitRootMap.set(sid, rsid);
     }
-    if (sid && cid && String(t.mode || '') !== 'lifecycle' && !directConvBySid.has(sid)) {
+    if (
+      sid &&
+      cid &&
+      String(t.mode || '') !== 'lifecycle' &&
+      String(t.mode || '') !== 'conclude' &&
+      !directConvBySid.has(sid)
+    ) {
       directConvBySid.set(sid, cid);
     }
   }
@@ -328,7 +527,8 @@ export function readSessions(quota, paths = resolveDataPaths()) {
   }
 
   for (const t of turns) {
-    if (String(t.mode || '') === 'lifecycle') continue;
+    const m = String(t.mode || '');
+    if (m === 'lifecycle' || m === 'conclude') continue;
     const sid = String(t.session_id || '');
     const cid = t.agy_conversation_id ? String(t.agy_conversation_id).trim() : '';
     if (!cid) continue;
@@ -415,6 +615,11 @@ export function readSessions(quota, paths = resolveDataPaths()) {
       group = grouped.get(groupKey);
     }
     if (!group) {
+      if (isConclude) {
+        // Never materialize an orphan conclude record without an active dialogue turn in this (root, conv) group!
+        visibleTurnCount -= 1;
+        continue;
+      }
       group = {
         rootSessionId: rootId,
         latestSessionId: sid,
@@ -477,12 +682,18 @@ export function readSessions(quota, paths = resolveDataPaths()) {
     const phaseStr = String(t.phase || defaultPhaseForMode(tMode, sbx));
 
     if (isConclude) {
-      group.hasConclusion = true;
-      const verdict = inferVerdict(t);
       const basedDid = String(t.based_on_dispatch_id || '');
       const matchesLatestTurn =
-        (!group.latestValidSessionId || sid === group.latestValidSessionId) &&
+        Boolean(group.latestValidSessionId) &&
+        sid === group.latestValidSessionId &&
         (!basedDid || !group.latestValidDispatchId || basedDid === group.latestValidDispatchId);
+      if (!group.latestValidSessionId) {
+        // Ignore conclude attached to a group with zero completed ok dialogue turns
+        visibleTurnCount -= 1;
+        continue;
+      }
+      group.hasConclusion = true;
+      const verdict = inferVerdict(t);
       const cObj = {
         verdict,
         phase: phaseStr,
@@ -613,7 +824,7 @@ export function readSessions(quota, paths = resolveDataPaths()) {
 
   const allSessions = Array.from(grouped.values()).sort((a, b) => b.updatedAt - a.updatedAt);
   const sessions = allSessions.filter((s) => !s.hidden);
-  return { sessions, allSessions, totalTurns: visibleTurnCount, knownDispatchIds };
+  return { sessions, allSessions, totalTurns: visibleTurnCount, knownDispatchIds, nextExpirySec };
 }
 
 function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, pidCheck) {
@@ -659,6 +870,11 @@ function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, p
   const sbx = String(obj.sandbox || 'read-only');
   const mode = String(obj.mode || 'discuss');
 
+  const partialResponse = String(obj.partial_response || '');
+  const partialSig = partialResponse
+    ? `${partialResponse.length}:${createHash('sha256').update(partialResponse).digest('hex').slice(0, 12)}`
+    : '0';
+
   return {
     dispatchId: did,
     pid,
@@ -687,7 +903,9 @@ function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, p
     isoTime: String(obj.iso_time || ''),
     prompt: String(obj.prompt || ''),
     contextFiles: Array.isArray(obj.context_files) ? obj.context_files : [],
-    partialResponse: String(obj.partial_response || ''),
+    partialResponse,
+    partialSig,
+    _activeFilePath: activeFilePath || '',
     _lockFilePath: lockFilePath || '',
   };
 }
@@ -826,6 +1044,7 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
       contextFiles: activeTurn.contextFiles || [],
       prompt: activeTurn.prompt,
       partialResponse: activeTurn.partialResponse,
+      partialSig: activeTurn.partialSig || String((activeTurn.partialResponse || '').length),
       liveActivity: liveActivityText,
       response: fallbackResponse,
       error: '',
@@ -892,6 +1111,7 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
     contextFiles: activeTurn.contextFiles || [],
     prompt: activeTurn.prompt,
     partialResponse: activeTurn.partialResponse,
+    partialSig: activeTurn.partialSig || String((activeTurn.partialResponse || '').length),
     liveActivity: liveActivityText,
     response: fallbackResponse,
     error: '',
@@ -943,24 +1163,86 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
   return sessions;
 }
 
-function getParsedHistoryAndQuota(paths = resolveDataPaths()) {
-  const diskSig = `${safeStatSig(paths.historyFile)}|${safeStatSig(paths.quotaFile)}|${safeStatSig(paths.settingsFile)}`;
-  if (cachedParsedResult && cachedParsedSig === diskSig) {
-    return { diskSig, ...cachedParsedResult };
+function applyQuotaLabelFallback(sessionsList, quota) {
+  const quotaFp = quota && quota.account_fp ? String(quota.account_fp) : '';
+  const quotaLabel =
+    quota && (quota.account_label || quota.account_email)
+      ? String(quota.account_label || quota.account_email)
+      : '';
+  if (!quotaFp || !quotaLabel || !Array.isArray(sessionsList) || sessionsList.length === 0) {
+    return sessionsList;
   }
-  const quota = readQuota(paths);
-  const settings = readSettings(paths);
-  const { sessions, allSessions, totalTurns, knownDispatchIds } = readSessions(quota, paths);
-  cachedParsedSig = diskSig;
-  cachedParsedResult = { quota, settings, sessions, allSessions, totalTurns, knownDispatchIds };
-  return { diskSig, quota, settings, sessions, allSessions, totalTurns, knownDispatchIds };
+  let changed = false;
+  const mapped = sessionsList.map((s) => {
+    if (!s || s.accountLabel || s.accountFp !== quotaFp) return s;
+    changed = true;
+    const hist = Array.isArray(s.accountHistory) ? s.accountHistory.slice() : [];
+    const hashTag = `#${quotaFp}`;
+    const hIdx = hist.indexOf(hashTag);
+    if (hIdx !== -1) hist[hIdx] = quotaLabel;
+    else if (!hist.includes(quotaLabel)) hist.push(quotaLabel);
+    return Object.assign({}, s, { accountLabel: quotaLabel, accountHistory: hist });
+  });
+  return changed ? mapped : sessionsList;
+}
+
+function getParsedHistoryAndQuota(paths = resolveDataPaths(), pidCheck = isPidAlive) {
+  const nowSec = Date.now() / 1000;
+  const histStat = safeStatSig(paths.historyFile);
+  const recoverSig = computeRecoverDirSig(paths, pidCheck);
+  const quotaStat = safeStatSig(paths.quotaFile);
+  const settingsStat = safeStatSig(paths.settingsFile);
+
+  const histKey = `${paths.historyFile}|${histStat}|${recoverSig}`;
+  if (!cachedHistoryData || cachedHistoryKey !== histKey || nowSec >= cachedHistoryNextExpirySec) {
+    const parsed = readSessions(null, paths, nowSec, pidCheck);
+    cachedHistoryKey = histKey;
+    cachedHistoryNextExpirySec = parsed.nextExpirySec;
+    cachedHistoryData = parsed;
+  }
+
+  const quotaKey = `${paths.quotaFile}|${quotaStat}`;
+  if (cachedQuotaKey !== quotaKey) {
+    cachedQuotaData = readQuota(paths);
+    cachedQuotaKey = quotaKey;
+  }
+
+  const settingsKey = `${paths.settingsFile}|${settingsStat}`;
+  if (!cachedSettingsData || cachedSettingsKey !== settingsKey) {
+    cachedSettingsData = readSettings(paths);
+    cachedSettingsKey = settingsKey;
+  }
+
+  const diskSig = `${histStat}|${recoverSig}|${quotaStat}|${settingsStat}`;
+  return {
+    diskSig,
+    histStat,
+    quotaStat,
+    settingsStat,
+    quota: cachedQuotaData,
+    settings: cachedSettingsData,
+    sessions: cachedHistoryData.sessions,
+    allSessions: cachedHistoryData.allSessions,
+    totalTurns: cachedHistoryData.totalTurns,
+    knownDispatchIds: cachedHistoryData.knownDispatchIds,
+  };
 }
 
 function stripInternalActiveFields(activeTurn) {
   if (!activeTurn) return null;
   const out = Object.assign({}, activeTurn);
   delete out._lockFilePath;
+  delete out._activeFilePath;
   return out;
+}
+
+export function isQuotaMatchingAuthSig(quotaObj, authSig) {
+  if (!quotaObj || typeof quotaObj !== 'object') return false;
+  const sig = String(authSig || '').trim();
+  if (sig && sig !== 'missing') {
+    return Boolean(quotaObj.auth_sig) && String(quotaObj.auth_sig) === sig;
+  }
+  return !quotaObj.auth_sig;
 }
 
 export function buildBoardState(
@@ -971,16 +1253,28 @@ export function buildBoardState(
 ) {
   const {
     diskSig,
-    quota,
+    quotaStat,
+    settingsStat,
+    quota: rawQuota,
     settings,
     sessions: allVisibleSessions,
     totalTurns,
     knownDispatchIds,
-  } = getParsedHistoryAndQuota(paths);
+  } = getParsedHistoryAndQuota(paths, pidCheck);
+
+  const authEnv = (options && options.env) || process.env;
+  const currentAuthSig = computeCodexAuthSig(authEnv);
+  const authSwitched = Boolean(rawQuota && rawQuota.auth_sig && rawQuota.auth_sig !== currentAuthSig);
+  const quotaStale =
+    authSwitched ||
+    (!rawQuota && currentAuthSig !== 'missing') ||
+    !isQuotaMatchingAuthSig(rawQuota, currentAuthSig);
+  const effectiveQuota = quotaStale ? null : rawQuota;
+  const cliPrefix = formatDispatchCliPrefix();
 
   const strictScope = Boolean(options && options.strictConversationScope);
   const convId = String((options && options.conversationId) || '').trim();
-  const sharedMetaSig = `${safeStatSig(paths.quotaFile)}|${safeStatSig(paths.settingsFile)}`;
+  const sharedMetaSig = `${quotaStat}|${settingsStat}|${currentAuthSig}`;
 
   if (strictScope || convId) {
     if (!isValidConversationId(convId)) {
@@ -989,14 +1283,26 @@ export function buildBoardState(
         .digest('hex')
         .slice(0, 20);
       if (clientEtag && clientEtag === emptyEtag) {
-        return { unchanged: true, etag: emptyEtag, uiVersion: UI_VERSION, conversationId: '' };
+        return {
+          unchanged: true,
+          etag: emptyEtag,
+          uiVersion: UI_VERSION,
+          conversationId: '',
+          authSig: currentAuthSig,
+          quotaStale,
+          authSwitched,
+        };
       }
       return {
         unchanged: false,
         etag: emptyEtag,
         uiVersion: UI_VERSION,
         conversationId: '',
-        quota,
+        authSig: currentAuthSig,
+        quotaStale,
+        authSwitched,
+        cliPrefix,
+        quota: effectiveQuota,
         settings,
         activeTurn: null,
         sessions: [],
@@ -1005,27 +1311,38 @@ export function buildBoardState(
       };
     }
 
-    const scopedBaseSessions = allVisibleSessions.filter((s) => sessionMatchesConversation(s, convId));
+    const scopedBaseSessions = applyQuotaLabelFallback(
+      allVisibleSessions.filter((s) => sessionMatchesConversation(s, convId)),
+      effectiveQuota
+    );
     const scopedHistorySig = scopedBaseSessions
       .map(
         (s) =>
-          `${s.rootSessionId}:${s.updatedAt}:${s.turns.length}:${s.dialogueRounds}:${s.activeVerdict || ''}:${s.archived ? 1 : 0}:${s.status || ''}`
+          `${s.rootSessionId}:${s.updatedAt}:${s.turns.length}:${s.dialogueRounds}:${s.activeVerdict || ''}:${s.archived ? 1 : 0}:${s.isSharedRoot ? 1 : 0}:${s.status || ''}:${s.accountLabel || ''}`
       )
       .join(',');
     const activeTurn = stripInternalActiveFields(
       readActiveTurnForConversation(convId, knownDispatchIds, paths, pidCheck)
     );
     const activeSig = activeTurn
-      ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialResponse.length}`
+      ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
       : 'idle';
     const etag = createHash('sha256')
       .update(`${UI_VERSION}|conv:${convId}|${sharedMetaSig}|${scopedHistorySig}|${activeSig}`)
       .digest('hex')
       .slice(0, 20);
     if (clientEtag && clientEtag === etag) {
-      return { unchanged: true, etag, uiVersion: UI_VERSION, conversationId: convId };
+      return {
+        unchanged: true,
+        etag,
+        uiVersion: UI_VERSION,
+        conversationId: convId,
+        authSig: currentAuthSig,
+        quotaStale,
+        authSwitched,
+      };
     }
-    const sessions = mergeActiveTurnIntoSessions(scopedBaseSessions, activeTurn, quota);
+    const sessions = mergeActiveTurnIntoSessions(scopedBaseSessions, activeTurn, effectiveQuota);
     const scopedTurnCount =
       scopedBaseSessions.reduce((acc, s) => acc + (Array.isArray(s.turns) ? s.turns.length : 0), 0) +
       (activeTurn ? 1 : 0);
@@ -1034,7 +1351,11 @@ export function buildBoardState(
       etag,
       uiVersion: UI_VERSION,
       conversationId: convId,
-      quota,
+      authSig: currentAuthSig,
+      quotaStale,
+      authSwitched,
+      cliPrefix,
+      quota: effectiveQuota,
       settings,
       activeTurn,
       sessions,
@@ -1045,22 +1366,35 @@ export function buildBoardState(
 
   const activeTurn = stripInternalActiveFields(readActiveTurn(knownDispatchIds, paths, pidCheck));
   const activeSig = activeTurn
-    ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialResponse.length}`
+    ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
     : 'idle';
+  const unscopedExpirySig = `${allVisibleSessions.length}:${totalTurns}`;
   const etag = createHash('sha256')
-    .update(`${UI_VERSION}|${diskSig}|${activeSig}`)
+    .update(`${UI_VERSION}|${diskSig}|${unscopedExpirySig}|${currentAuthSig}|${activeSig}`)
     .digest('hex')
     .slice(0, 20);
 
   if (clientEtag && clientEtag === etag) {
-    return { unchanged: true, etag, uiVersion: UI_VERSION };
+    return {
+      unchanged: true,
+      etag,
+      uiVersion: UI_VERSION,
+      authSig: currentAuthSig,
+      quotaStale,
+      authSwitched,
+    };
   }
-  const sessions = mergeActiveTurnIntoSessions(allVisibleSessions, activeTurn, quota);
+  const baseWithLabels = applyQuotaLabelFallback(allVisibleSessions, effectiveQuota);
+  const sessions = mergeActiveTurnIntoSessions(baseWithLabels, activeTurn, effectiveQuota);
   return {
     unchanged: false,
     etag,
     uiVersion: UI_VERSION,
-    quota,
+    authSig: currentAuthSig,
+    quotaStale,
+    authSwitched,
+    cliPrefix,
+    quota: effectiveQuota,
     settings,
     activeTurn,
     sessions,
@@ -1069,55 +1403,80 @@ export function buildBoardState(
   };
 }
 
-function triggerQuotaRefresh(targetModelOverride = '') {
-  if (inflightRefreshPromise) {
-    return inflightRefreshPromise;
+export function triggerQuotaRefresh(
+  targetModelOverride = '',
+  paths = resolveDataPaths(),
+  runner = execDispatchScript,
+  env = process.env
+) {
+  const startAuthSig = computeCodexAuthSig(env);
+  const settings = readSettings(paths);
+  const focusModel =
+    String(targetModelOverride || '').trim() ||
+    (settings.strategy === 'fixed' && settings.fixed_model ? settings.fixed_model : '');
+  const refreshKey = `${startAuthSig}|${focusModel}`;
+
+  if (inflightRefreshByKey.has(refreshKey)) {
+    return inflightRefreshByKey.get(refreshKey);
   }
+
   const now = Date.now();
-  if (!targetModelOverride && now - lastRefreshAt < 10000) {
+  const cachedNow = readQuota(paths);
+  const cacheMatchesAuth = isQuotaMatchingAuthSig(cachedNow, startAuthSig);
+  if (
+    !targetModelOverride &&
+    cacheMatchesAuth &&
+    lastRefreshKey === refreshKey &&
+    now - lastRefreshAt < 10000
+  ) {
     return Promise.resolve({
       ok: true,
       throttled: true,
       busy: false,
       cached: true,
-      quota: readQuota(),
+      authSig: startAuthSig,
+      quota: cachedNow,
       notice: '刚刚已刷新，展示最新额度',
     });
   }
 
-  const settings = readSettings();
-  const focusModel =
-    String(targetModelOverride || '').trim() ||
-    (settings.strategy === 'fixed' && settings.fixed_model ? settings.fixed_model : '');
   const args = ['quota', '--refresh', '--lock-timeout', '0.8'];
   if (focusModel) {
     args.push('-m', focusModel);
   }
 
-  inflightRefreshPromise = execDispatchScript(args, 22000)
+  const promise = runner(args, 22000)
     .then(({ code, err, stderr }) => {
+      const endAuthSig = computeCodexAuthSig(env);
+      const latestQuota = readQuota(paths);
+      const validQuota = isQuotaMatchingAuthSig(latestQuota, endAuthSig) ? latestQuota : null;
       if (code === 11) {
         return {
           ok: true,
           busy: true,
-          cached: true,
+          cached: Boolean(validQuota),
           exitCode: 11,
-          quota: readQuota(),
-          notice: '正在执行协同任务，当前显示最近一次额度',
+          authSig: endAuthSig,
+          quota: validQuota,
+          notice: validQuota
+            ? '正在执行协同任务，当前显示最近一次额度'
+            : '正在执行协同任务，待当前轮次释放后自动同步新账号额度',
           error: '',
         };
       }
       const ok = code === 0 || code === 10;
-      if (ok) {
+      if (ok && endAuthSig === startAuthSig) {
         lastRefreshAt = Date.now();
-        cachedParsedSig = '';
+        lastRefreshKey = refreshKey;
       }
+      cachedQuotaKey = '';
       return {
         ok,
         busy: false,
         cached: false,
         exitCode: code,
-        quota: readQuota(),
+        authSig: endAuthSig,
+        quota: validQuota,
         notice: '',
         error: ok
           ? ''
@@ -1127,10 +1486,11 @@ function triggerQuotaRefresh(targetModelOverride = '') {
       };
     })
     .finally(() => {
-      inflightRefreshPromise = null;
+      inflightRefreshByKey.delete(refreshKey);
     });
 
-  return inflightRefreshPromise;
+  inflightRefreshByKey.set(refreshKey, promise);
+  return promise;
 }
 
 async function updateBoardSettings(payload = {}) {
@@ -1166,7 +1526,7 @@ async function updateBoardSettings(payload = {}) {
   }
 
   const { code, stdout, stderr, err } = await execDispatchScript(args, 10000);
-  cachedParsedSig = '';
+  cachedSettingsKey = '';
   if (code !== 0) {
     return {
       ok: false,
@@ -1205,17 +1565,34 @@ export async function runSessionCleanupAction(
   payload,
   source = 'manual',
   lockTimeoutSec = '2.5',
-  paths = resolveDataPaths()
+  paths = resolveDataPaths(),
+  runner = execDispatchScript
 ) {
-  const sid = String((payload && payload.sessionId) || '').trim();
+  const rawList = Array.isArray(payload && payload.sessionIds)
+    ? payload.sessionIds
+    : payload && payload.sessionId
+      ? [payload.sessionId]
+      : [];
+  const sids = [];
+  for (const rawS of rawList) {
+    const st = String(rawS || '').trim();
+    if (!st || st.startsWith('live-')) {
+      return { ok: false, error: '无效的会话或操作类型' };
+    }
+    if (!sids.includes(st)) sids.push(st);
+  }
   const action = String((payload && payload.action) || '').trim();
   const allowed =
     source === 'agy_sync'
       ? ['archive', 'unarchive', 'hide', 'unhide']
       : ['archive', 'unarchive', 'remove_local'];
-  if (!sid || sid.startsWith('live-') || !allowed.includes(action)) {
+  if (sids.length === 0 || !allowed.includes(action)) {
     return { ok: false, error: '无效的会话或操作类型' };
   }
+  if (sids.length > 1 && !['archive', 'unarchive', 'hide', 'unhide'].includes(action)) {
+    return { ok: false, error: '批量操作仅支持归档与恢复，拒绝执行破坏性移除' };
+  }
+
   let reqConv = '';
   if (source === 'manual' && payload && (payload.enforceConversationScope || payload.conversationId)) {
     reqConv = String(payload.conversationId || '').trim();
@@ -1223,13 +1600,18 @@ export async function runSessionCleanupAction(
       return { ok: false, error: '未识别到当前会话上下文，拒绝执行操作' };
     }
     const { allSessions } = getParsedHistoryAndQuota(paths);
-    const targetGroup = (allSessions || []).find(
-      (g) =>
-        sessionMatchesConversation(g, reqConv) &&
-        (g.rootSessionId === sid || g.latestSessionId === sid || g.displaySessionId === sid)
-    );
-    if (!targetGroup) {
-      return { ok: false, error: '该议题不属于当前会话，拒绝跨会话操作' };
+    for (const sid of sids) {
+      const targetGroup = (allSessions || []).find(
+        (g) =>
+          sessionMatchesConversation(g, reqConv) &&
+          (g.rootSessionId === sid || g.latestSessionId === sid || g.displaySessionId === sid)
+      );
+      if (!targetGroup) {
+        return { ok: false, error: '该议题不属于当前会话，拒绝跨会话操作' };
+      }
+      if (sids.length > 1 && targetGroup.isSharedRoot) {
+        return { ok: false, error: '批量归档不可包含跨会话共享议题' };
+      }
     }
   } else if (source === 'agy_sync' && payload && payload.conversationId) {
     const syncConv = String(payload.conversationId || '').trim();
@@ -1237,30 +1619,79 @@ export async function runSessionCleanupAction(
       reqConv = syncConv;
     }
   }
-  const args = [
-    'cleanup',
-    '--session',
-    sid,
+
+  const args = ['cleanup'];
+  for (const sid of sids) {
+    args.push('--session', sid);
+  }
+  args.push(
     '--action',
     action,
     '--source',
     source,
     '--lock-timeout',
     String(lockTimeoutSec),
-  ];
+    '--json'
+  );
   if (reqConv) {
     args.push('--conversation', reqConv);
   }
-  const { code, stderr, err } = await execDispatchScript(args, 25000);
-  cachedParsedSig = '';
+  if (payload && payload.onlySettled && action === 'archive') {
+    args.push('--only-settled');
+  }
+  const timeoutMs = Math.min(60000, 20000 + sids.length * 2500);
+  const { code, stdout, stderr, err } = await runner(args, timeoutMs);
+  invalidateRuntimeCaches();
+
+  let parsed = null;
+  try {
+    const lines = String(stdout || '').trim().split('\n');
+    parsed = lines.length > 0 ? JSON.parse(lines[lines.length - 1]) : null;
+  } catch {
+    parsed = null;
+  }
+  const results = parsed && Array.isArray(parsed.results) ? parsed.results : null;
+  const succeededCount = results
+    ? results.filter((r) => r && r.ok).length
+    : code === 0
+      ? sids.length
+      : 0;
+
   if (code === 0) {
-    return { ok: true, action, sessionId: sid };
+    return {
+      ok: true,
+      action,
+      sessionId: sids[0],
+      sessionIds: sids,
+      results,
+      succeededCount,
+      totalCount: sids.length,
+    };
   }
   if (code === 11) {
-    return { ok: false, busy: true, error: '当前有任务正在运行，请稍后再试' };
+    return {
+      ok: false,
+      busy: true,
+      action,
+      sessionId: sids[0],
+      sessionIds: sids,
+      results,
+      succeededCount,
+      totalCount: sids.length,
+      error:
+        sids.length > 1 && succeededCount > 0
+          ? `已完成 ${succeededCount}/${sids.length} 项，其余议题当前繁忙，请稍后再试`
+          : '当前有任务正在运行，请稍后再试',
+    };
   }
   return {
     ok: false,
+    action,
+    sessionId: sids[0],
+    sessionIds: sids,
+    results,
+    succeededCount,
+    totalCount: sids.length,
     error: String(stderr || (err && err.message) || '操作失败').trim().slice(0, 200),
   };
 }
@@ -1525,6 +1956,7 @@ export function createLifecycleSyncController(deps = {}) {
     running = true;
     const isFast = mode === 'fast';
     const nextPendingRoots = new Set();
+    const rootOrder = [];
     let cycleValid = false;
 
     try {
@@ -1558,11 +1990,14 @@ export function createLifecycleSyncController(deps = {}) {
       const rootGroupCounts = new Map();
       for (const g of allSessions) {
         if (g && g.rootSessionId) {
-          rootGroupCounts.set(g.rootSessionId, (rootGroupCounts.get(g.rootSessionId) || 0) + 1);
+          const rid = String(g.rootSessionId);
+          rootOrder.push(rid);
+          rootGroupCounts.set(rid, (rootGroupCounts.get(rid) || 0) + 1);
         }
       }
 
       const convProbeCache = new Map();
+      const actionBuckets = new Map();
 
       for (const group of allSessions) {
         if (!enabled || expectedGen !== generation) return;
@@ -1615,30 +2050,80 @@ export function createLifecycleSyncController(deps = {}) {
           continue;
         }
 
-        if (!enabled || expectedGen !== generation) return;
-        const res = await execCleanup({
-          sessionId: rootId,
-          action: desiredAction,
-          conversationId: cids.length === 1 ? cids[0] : '',
-        });
-        if (!enabled || expectedGen !== generation) return;
+        const targetConv = cids.length === 1 ? cids[0] : '';
+        const bucketKey = `${targetConv}::${desiredAction}`;
+        if (!actionBuckets.has(bucketKey)) {
+          actionBuckets.set(bucketKey, {
+            action: desiredAction,
+            conversationId: targetConv,
+            rootIds: [],
+          });
+        }
+        const b = actionBuckets.get(bucketKey);
+        if (!b.rootIds.includes(rootId)) {
+          b.rootIds.push(rootId);
+        }
+      }
 
-        if (res && res.ok) {
-          strikes.delete(rootId);
-          busyRetries.delete(rootId);
-        } else if (res && res.busy) {
-          const tries = (busyRetries.get(rootId) || 0) + 1;
+      const applyOutcomeToRoot = (rId, itemOk, itemBusy) => {
+        if (itemOk) {
+          strikes.delete(rId);
+          busyRetries.delete(rId);
+        } else if (itemBusy) {
+          const tries = (busyRetries.get(rId) || 0) + 1;
           if (tries <= MAX_BUSY_RETRIES) {
-            busyRetries.set(rootId, tries);
-            nextPendingRoots.add(rootId);
+            busyRetries.set(rId, tries);
+            nextPendingRoots.add(rId);
           } else {
-            busyRetries.delete(rootId);
-            strikes.delete(rootId);
+            busyRetries.delete(rId);
+            strikes.delete(rId);
           }
         } else {
           // Permanent/non-busy cleanup failure: drop from fast retry and wait for next full scan
-          strikes.delete(rootId);
-          busyRetries.delete(rootId);
+          strikes.delete(rId);
+          busyRetries.delete(rId);
+        }
+      };
+
+      for (const bucket of actionBuckets.values()) {
+        if (!enabled || expectedGen !== generation) return;
+        const reqPayload =
+          bucket.rootIds.length === 1
+            ? {
+                sessionId: bucket.rootIds[0],
+                action: bucket.action,
+                conversationId: bucket.conversationId,
+              }
+            : {
+                sessionIds: bucket.rootIds,
+                sessionId: bucket.rootIds[0],
+                action: bucket.action,
+                conversationId: bucket.conversationId,
+              };
+        const res = await execCleanup(reqPayload);
+        if (!enabled || expectedGen !== generation) return;
+
+        if (res && Array.isArray(res.results) && res.results.length > 0) {
+          const byId = new Map();
+          for (const item of res.results) {
+            if (item && item.session_id) byId.set(String(item.session_id), item);
+            if (item && item.root_session_id) byId.set(String(item.root_session_id), item);
+          }
+          for (const rId of bucket.rootIds) {
+            const it = byId.get(rId);
+            if (it) {
+              const isBusy =
+                it.exit_code === 11 ||
+                ['active_busy', 'remote_active', 'skipped_deadline'].includes(String(it.status || ''));
+              applyOutcomeToRoot(rId, Boolean(it.ok), isBusy);
+            } else {
+              applyOutcomeToRoot(rId, Boolean(res.ok), Boolean(res.busy));
+            }
+          }
+        } else {
+          for (const rId of bucket.rootIds) {
+            applyOutcomeToRoot(rId, Boolean(res && res.ok), Boolean(res && res.busy));
+          }
         }
       }
 
@@ -1657,13 +2142,20 @@ export function createLifecycleSyncController(deps = {}) {
         if (!isFast) {
           lastFullSyncFinishedAt = now();
         }
+        const orderedPending = new Set();
+        for (const rid of rootOrder) {
+          if (nextPendingRoots.has(rid)) orderedPending.add(rid);
+        }
+        for (const rid of nextPendingRoots) {
+          orderedPending.add(rid);
+        }
         for (const k of Array.from(strikes.keys())) {
-          if (!nextPendingRoots.has(k)) strikes.delete(k);
+          if (!orderedPending.has(k)) strikes.delete(k);
         }
         for (const k of Array.from(busyRetries.keys())) {
-          if (!nextPendingRoots.has(k)) busyRetries.delete(k);
+          if (!orderedPending.has(k)) busyRetries.delete(k);
         }
-        pendingRoots = nextPendingRoots;
+        pendingRoots = orderedPending;
         if (pendingRoots.size > 0) {
           schedule(FAST_RETRY_DELAY_MS, 'fast');
         }
@@ -1709,7 +2201,12 @@ export function createLifecycleSyncController(deps = {}) {
   };
 }
 
-export function cancelVerifiedActiveTurn(payload = {}, paths = resolveDataPaths()) {
+export function cancelVerifiedActiveTurn(
+  payload = {},
+  paths = resolveDataPaths(),
+  pidCheck = isPidAlive,
+  hooks = {}
+) {
   const reqDid = String(payload.dispatchId || '').trim();
   const reqConv = String(payload.conversationId || '').trim();
   const enforceScope = Boolean(payload.enforceConversationScope || reqConv);
@@ -1717,14 +2214,15 @@ export function cancelVerifiedActiveTurn(payload = {}, paths = resolveDataPaths(
     return { ok: false, error: '未识别到当前会话上下文，拒绝跨会话终止' };
   }
   const active = enforceScope
-    ? readActiveTurnForConversation(reqConv, new Set(), paths, isPidAlive)
-    : readActiveTurn(new Set(), paths, isPidAlive);
+    ? readActiveTurnForConversation(reqConv, new Set(), paths, pidCheck)
+    : readActiveTurn(new Set(), paths, pidCheck);
   if (!active || !active.pid) {
     return { ok: false, error: '当前会话没有正在运行的协同任务' };
   }
   if (!reqDid || !active.dispatchId || reqDid !== active.dispatchId) {
     return { ok: false, error: '该任务已结束或调度标识不匹配' };
   }
+  const targetActiveFile = active._activeFilePath || paths.activeFile;
   const targetLockFile = active._lockFilePath || paths.lockFile;
   if (!targetLockFile || !existsSync(targetLockFile)) {
     return { ok: false, error: '未检测到活动调度锁' };
@@ -1743,48 +2241,125 @@ export function cancelVerifiedActiveTurn(payload = {}, paths = resolveDataPaths(
   }
 
   const childEnv = buildCleanChildEnv();
+  const safeDid = String(active.dispatchId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  const writeCoopCancelMarker = () => {
+    if (!safeDid || !paths.activeDir) return;
+    try {
+      mkdirSync(paths.activeDir, { recursive: true });
+      writeFileSync(join(paths.activeDir, `cancel-${safeDid}.req`), `${Date.now()}\n`, 'utf-8');
+    } catch {
+      // best-effort marker; OS signal / taskkill below still enforces termination
+    }
+  };
+
+  const lockStillOwnedByActive = () => {
+    const latestLock = readLockMetadataSafe(targetLockFile);
+    const mp = latestLock.match(/\bpid=(\d+)/);
+    const md = latestLock.match(/\bdispatch_id=([^\s]+)/);
+    return Boolean(mp && Number(mp[1]) === active.pid && md && md[1] === active.dispatchId);
+  };
+  const isSavingCancellation = () => {
+    try {
+      const curRaw = JSON.parse(readFileSync(targetActiveFile, 'utf-8'));
+      return Boolean(
+        curRaw &&
+          curRaw.dispatch_id === active.dispatchId &&
+          Number(curRaw.pid) === active.pid &&
+          curRaw.state === 'cancelling'
+      );
+    } catch {
+      return false;
+    }
+  };
+  const sleep100ms =
+    typeof hooks.onWaitTick === 'function'
+      ? () => hooks.onWaitTick(100)
+      : (() => {
+          const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+          return () => Atomics.wait(sleepBuf, 0, 0, 100);
+        })();
+  const waitCooperativeExit = (maxTicks100ms, savingGraceTicks100ms = 25) => {
+    for (let i = 0; i < maxTicks100ms && pidCheck(active.pid); i++) {
+      sleep100ms();
+    }
+    for (
+      let g = 0;
+      g < savingGraceTicks100ms && pidCheck(active.pid) && isSavingCancellation();
+      g++
+    ) {
+      sleep100ms();
+    }
+  };
+
   if (process.platform === 'win32') {
-    const probe = spawnSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-Command',
-        `(Get-CimInstance Win32_Process -Filter "ProcessId=${active.pid}").CommandLine`,
-      ],
-      { timeout: 3000, encoding: 'utf-8', env: childEnv }
-    );
-    const cmdLine = String((probe && probe.stdout) || '');
+    const cmdLine =
+      typeof hooks.inspectCmdLine === 'function'
+        ? String(hooks.inspectCmdLine(active.pid) || '')
+        : String(
+            (spawnSync(
+              'powershell.exe',
+              [
+                '-NoProfile',
+                '-Command',
+                `(Get-CimInstance Win32_Process -Filter "ProcessId=${active.pid}").CommandLine`,
+              ],
+              { timeout: 3000, encoding: 'utf-8', env: childEnv }
+            ) || {}).stdout || ''
+          );
     if (!cmdLine.includes('council_dispatch.py') && !cmdLine.includes('codex_dispatch.py')) {
       return { ok: false, error: '进程命令行校验未通过，拒绝终止非调度进程' };
     }
-    const tk = spawnSync('taskkill', ['/F', '/PID', String(active.pid), '/T'], {
-      timeout: 4000,
-      encoding: 'utf-8',
-      env: childEnv,
-    });
-    if (!tk || tk.status !== 0) {
-      return {
-        ok: false,
-        error: String((tk && (tk.stderr || tk.stdout)) || 'taskkill 执行失败').trim().slice(0, 160),
-      };
+    writeCoopCancelMarker();
+    // Give Python up to 2.8s + 2.5s saving grace to cooperatively interrupt turn and archive partial history
+    waitCooperativeExit(28);
+    if (pidCheck(active.pid) && lockStillOwnedByActive()) {
+      const tk =
+        typeof hooks.killProcess === 'function'
+          ? hooks.killProcess(active.pid)
+          : spawnSync('taskkill', ['/F', '/PID', String(active.pid), '/T'], {
+              timeout: 4000,
+              encoding: 'utf-8',
+              env: childEnv,
+            });
+      if ((!tk || tk.status !== 0) && pidCheck(active.pid)) {
+        return {
+          ok: false,
+          error: String((tk && (tk.stderr || tk.stdout)) || 'taskkill 执行失败').trim().slice(0, 160),
+        };
+      }
     }
   } else {
-    const probe = spawnSync('ps', ['-p', String(active.pid), '-o', 'command='], {
-      timeout: 2500,
-      encoding: 'utf-8',
-      env: childEnv,
-    });
-    const cmdLine = String((probe && probe.stdout) || '');
+    const cmdLine =
+      typeof hooks.inspectCmdLine === 'function'
+        ? String(hooks.inspectCmdLine(active.pid) || '')
+        : String(
+            (spawnSync('ps', ['-p', String(active.pid), '-o', 'command='], {
+              timeout: 2500,
+              encoding: 'utf-8',
+              env: childEnv,
+            }) || {}).stdout || ''
+          );
     if (!cmdLine.includes('council_dispatch.py') && !cmdLine.includes('codex_dispatch.py')) {
       return { ok: false, error: '进程命令行校验未通过，拒绝终止非调度进程' };
     }
-    try {
-      process.kill(active.pid, 'SIGTERM');
-    } catch (err) {
-      return { ok: false, error: String((err && err.message) || '发送终止信号失败') };
+    writeCoopCancelMarker();
+    // Prefer cooperative cancel marker first (800ms + up to 2.5s saving grace); only send SIGTERM if still alive
+    waitCooperativeExit(8);
+    if (pidCheck(active.pid) && lockStillOwnedByActive()) {
+      try {
+        if (typeof hooks.killProcess === 'function') {
+          hooks.killProcess(active.pid);
+        } else {
+          process.kill(active.pid, 'SIGTERM');
+        }
+      } catch (err) {
+        if (!err || err.code !== 'ESRCH') {
+          return { ok: false, error: String((err && err.message) || '发送终止信号失败') };
+        }
+      }
     }
   }
-  cachedParsedSig = '';
+  invalidateRuntimeCaches();
   return { ok: true, dispatchId: active.dispatchId, pid: active.pid };
 }
 

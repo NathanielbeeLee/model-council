@@ -7,7 +7,7 @@
 **Heterogeneous Dual-Model Peer Debate, Consensus Co-Design & Adversarial Review Plugin for Google Antigravity**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.4.1-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.5.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -38,7 +38,7 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
    - **Enable Once, Auto-Route Thereafter**: Type `/model-council` (at the start or mid-conversation) or ask to discuss/review with GPT to enable ModelCouncil for that conversation. Subsequent turns automatically convene GPT for substantive design, research, high-risk/cross-module coding, and pre-delivery review while answering simple Q&A and trivial edits directly. Say *"skip GPT this turn"* to bypass once, or *"disable ModelCouncil"* to turn it off for the rest of the session.
 
 1. **Dual-Surface Council Board (`模型议会`)**
-   - Persistent **Left-List + Right-Detail split layout** (`>= 440px`), distinct main-model indigo proposal surfaces vs. crisp GPT response cards, semantic consensus decision cards, and a **constant-height 38px speaker-aware sticky round bar** with top/bottom jump controls.
+   - Persistent **Left-List + Right-Detail split layout** (`>= 440px`), distinct main-model indigo proposal surfaces vs. crisp GPT response cards, semantic consensus decision cards, and a **constant-height 38px speaker-aware sticky round bar** with top/bottom jump controls, 1-click code-fence & file-path chip copy, live token-delta streaming, full Markdown topic brief export, and keyboard shortcuts (`/` search, `Esc` dismiss, `↑/↓` sidebar navigation).
    - **Transparent Dual-Model Telemetry**: Shows exact models and reasoning efforts on both sides of every round (e.g., `Claude Opus 5.5 · high` / `Gemini 4 Carbon · high ⇄ gpt-6.3-astra · high`).
    - **Smart Expandable Pulse Track**: Auto-expands live bidirectional communication pulse & 1-click `Cancel` button during active turns; collapses cleanly to a 1-line summary once settled.
 
@@ -48,12 +48,12 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
 
 3. **Native Official `codex app-server` Connection & 3-Minute Fallback**
    - Drives your local official OpenAI Codex CLI (`codex app-server`) directly over stdio JSON-RPC—no third-party reverse-proxy gateways required, and `~/.codex/auth.json` is never modified.
-   - Displays active account email and multi-bucket 5h / 7d official rate limits. On quota exhaustion (`exit=10`), starts a non-blocking 3-minute account-switch timer and seamlessly falls back to **Gemini Carbon / Neon** if unchanged.
+   - Displays active account email and multi-bucket 5h / 7d official rate limits, with automatic zero-click visible quota refresh whenever `~/.codex/auth.json` changes (guarded against stale cross-account cache overwrites). On quota exhaustion (`exit=10`), starts a non-blocking 3-minute account-switch timer and seamlessly falls back to **Gemini Carbon / Neon** if unchanged.
 
 4. **Automatic Conversation Archive/Delete Sync, Quiet Idle Sleep & Anti-Stall Watchdog**
-   - Automatically syncs archive/unarchive states and hides deleted Antigravity conversations (after 3 consecutive local confirmations, without overriding manual user archives).
-   - **Quiet Idle Lifecycle**: `codex app-server` and the Python dispatcher run strictly on-demand (`0` idle processes). When the `council_board` pane is closed or hidden, the frontend runs zero poll or live-clock timers; when visible and idle it checks approximately every 4s (switching to 1.5s during live turns), and when no lifecycle verification is pending the backend schedules zero periodic business timers or Language Server RPCs.
-   - Built-in **180s zero-event stream watchdog**, **15s live stderr heartbeats**, and verified `SIGTERM` turn interruption.
+   - Automatically syncs archive/unarchive states via single-connection batch RPCs (plus 1-click *"Archive settled topics"* in the panel) and hides deleted Antigravity conversations (after 3 consecutive local confirmations, without overriding manual user archives).
+   - **Quiet Idle Lifecycle & O(1) Storage**: `codex app-server` and the Python dispatcher run strictly on-demand (`0` idle processes, automatically disabling configured external MCP subprocesses during headless council turns) with `O(1)` atomic history appends and periodic root-whole compaction. When the `council_board` pane is closed or hidden, the frontend runs zero poll or live-clock timers; when visible and idle it checks approximately every 4s (switching to 1.5s during live turns), and when no lifecycle verification is pending the backend schedules zero periodic business timers or Language Server RPCs.
+   - Built-in **180s soft progress warning / 600s zero-event stream watchdog**, **15s live stderr heartbeats**, process-group cleanup, and cooperative turn cancellation preserving partial progress.
 
 ---
 
@@ -62,7 +62,7 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
 ### Prerequisites
 - **Google Antigravity** IDE
 - **Node.js >= 18**
-- **Python >= 3.10** (100% Python standard library, **zero `pip` dependencies**, cross-platform on macOS / Linux / Windows)
+- **Python >= 3.9** (compatible with macOS system Python 3.9 through Python 3.13+; 100% Python standard library, **zero `pip` dependencies**, cross-platform on macOS / Linux / Windows)
 - **Official OpenAI Codex CLI (`@openai/codex`)** or **ChatGPT / Codex Desktop** (authenticated once via `codex login`)
 
 ### Clone & Enable

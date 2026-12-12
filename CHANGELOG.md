@@ -2,6 +2,17 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.5.0] - 2026-12-12
+
+### Added
+- **Rich editorial Markdown, code-block copy & clickable file chips (`council_board/app.js`, `styles.css`)**: single-pass inline tokenizer supporting cross-token emphasis (e.g. `**fix \`a*b\` logic**`), external `https?://` links, 1-click copyable local file/line reference chips (`[file.py:42](/abs/path/file.py#L42)`), code-fence header bars with language labels (`c++`, `c#`, unclosed streaming fences) and 1-click code copy, task checkboxes, 2-level nested lists, strikethrough, and word-boundary italics.
+- **Real-time streaming token deltas & cooperative turn cancellation**: `wait_for_turn` now accumulates `item/agentMessage/delta` and `item/plan/delta` chunks for live board streaming (throttled to `>=0.5s` disk writes with idle-quiet trailing flush while keeping full in-memory partial output), distinguishes incomplete commentary-only turns from valid final answers, and supports cooperative `.data/active/cancel-<dispatch_id>.req` cancellation preserving partial output and `resume_hint`.
+- **Zero-click visible Codex account-switch detection (`auth_sig`)**: nanosecond `auth.json` signature tracking (`st_mtime_ns:st_size` / `bigint` `mtimeNs:size`) across Python and Node detects external Codex account switches immediately when the panel is visible (zero background probes while hidden) and prevents in-flight turns on a previous account from overwriting a newly switched account's quota cache.
+- **Single-connection batch session archiving & full Markdown brief export**: `council_dispatch.py cleanup` supports repeatable `--session` batching over one shared `codex app-server` connection with per-item short `history.lock` windows; `council_board` adds 1-click *"归档其余已结项议题 (N)"*, *"复制完整议题纪要 (Markdown)"*, verdict copy button, independent operation toast bar, runnable copy-resume commands, filter counts/reset, live host theme observer, and keyboard shortcuts (`/` search, `Esc` layered dismiss, `↑/↓` topic navigation).
+
+### Changed
+- **O(1) history append + root-whole periodic compaction & dynamic MCP isolation**: replaced full-file rewrite on every turn with `O(1)` newline-verified atomic append + periodic root-coherent compaction (`MAX_HISTORY_ROOTS = 120`, preserving live & `pending_user` roots, pruning orphan `conclude`/`lifecycle` records on both read and compaction), dynamically discovered all configured `[mcp_servers.*]` entries from `config.toml` (`Python 3.9+` compatible) so headless council turns spawn zero unnecessary MCP subprocesses, isolated `app-server` in its own process group for clean teardown, decoupled Node `history` / `quota` / `settings` caches with 30-day expiry tracking, and guarded scoped `resume` against untracked threads.
+
 ## [4.4.1] - 2026-12-12
 
 ### Changed

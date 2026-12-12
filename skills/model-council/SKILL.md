@@ -9,7 +9,7 @@ description: >-
   task complexity alone, quoted examples, plugin usage questions, OpenAI SDK coding, or subagents.
 ---
 
-# ModelCouncil · 模型议会 (v4.3 · Session-Scoped Opt-In Peer Co-Design Edition)
+# ModelCouncil · 模型议会 (v4.5 · Session-Scoped Opt-In Peer Co-Design Edition)
 
 ## 0. Mandatory Session-Scoped Activation Gate
 
@@ -57,9 +57,9 @@ Always use the **latest returned `session_id`** when calling `resume` or `conclu
    - Enter Round 3 **only** if Round 2 produced a **new counter-example** breaking the revised design or a **new untested alternative** (never burn Round 3 repeating arguments).
    - After 3 rounds: resolve code facts by running inspections/tests; pick the simplest design satisfying proven constraints; escalate genuine product/UX trade-offs via `ask_question` (and record `conclude --verdict pending_user`); **never** paper over unresolved data-safety or permission risks as "agreed".
 4. **Consensus Takeaway on the Board (`conclude --session <latest_sid> --expected-dispatch-id <LATEST_DID>`)**:
-   - Every settled discussion (or user-escalation checkpoint) writes a 0-token takeaway to `模型议会` (using independent `history.lock`, never blocked by other long-running sessions, and guarded against stale conclusions via `--expected-dispatch-id`). Lead directly with the crisp 1-sentence conclusion on the first line (avoid redundant prefixes or meta-labels), followed by concise bullet points for adopted safeguards and trimmed complexity.
+   - Every settled discussion (or user-escalation checkpoint) writes a 0-token takeaway to `模型议会` (using independent `history.lock`, never blocked by other long-running sessions, and guarded against stale conclusions via `--expected-dispatch-id`; only run `conclude` when the preceding turn printed `history_saved: true`). Lead directly with the crisp 1-sentence conclusion on the first line (avoid redundant prefixes or meta-labels), followed by concise bullet points for adopted safeguards and trimmed complexity.
 5. **Coding, Mid-Task Re-Consultation & Independent `review`**:
-   - **Coding Execution**: Keep at most **1** serial Codex stream (`run -s workspace-write` carrying the settled consensus brief, or `resume --session <latest_sid> -s workspace-write --phase 编码协同`; write-mode turns never auto-replay once started); fan out parallel modules to **Gemini Neon** (`invoke_subagent(Model="flash")`) or `run_workflow`. Maintain `<Artifact Directory Path>/scratch/council-handoff.md` on long multi-stage tasks.
+   - **Coding Execution**: Keep at most **1** serial Codex stream per conversation (`run -s workspace-write` carrying the settled consensus brief, or `resume --session <latest_sid> -s workspace-write --phase 编码协同`; write-mode turns never auto-replay once started); fan out parallel modules to **Gemini Neon** (`invoke_subagent(Model="flash")`) or `run_workflow`. Maintain `<Artifact Directory Path>/scratch/council-handoff.md` on long multi-stage tasks.
    - **Mid-Task Re-Consultation (`resume --session <latest_sid> --phase 执行磋商`)**: Trigger whenever real code invalidates a key design assumption, runtime/test behavior contradicts agreed expectations for unclear reasons, or fixing a bug requires breaking agreed file/contract boundaries.
    - **Pre-Delivery Independent Review (`review`)**: Always run in a **fresh read-only thread** before final delivery (automatically supports Git diffs in Git repos, directory file review in non-Git directories, or targeted `--path <file_or_dir>` review), then summarize clearly for the user.
 
@@ -90,7 +90,7 @@ Never modify `~/.codex/auth.json` or account-switcher storage yourself. When `co
 2. **On Wakeup**:
    - **First re-verify** `Session` is still `ON` and the user did not ask to skip GPT for this task during the wait; if disabled or skipped, finish directly with the current main model without calling `council_dispatch.py`.
    - Otherwise inspect workspace state (`git status --short`, `git diff`, and `git diff --cached` in Git repos; modified target files and `scratch/council-handoff.md` in non-Git workspaces).
-   - Run `council_dispatch.py quota --refresh --prev-account <ACCOUNT_FP> -m <RESOLVED_MODEL>`: resume GPT if `can_continue_gpt: true`, otherwise finish seamlessly with the current main model.
+   - Run `council_dispatch.py quota --refresh --prev-account <ACCOUNT_FP> -m <RESOLVED_MODEL>`: resume GPT if `can_continue_gpt: true`; if `quota` exits `10` (account unchanged or new account also exhausted), **do not start a second 180s timer**—finish immediately and seamlessly with the current main model.
 
 ---
 

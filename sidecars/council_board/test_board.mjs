@@ -13,10 +13,12 @@ const {
   buildBoardState,
   buildCleanChildEnv,
   cancelVerifiedActiveTurn,
+  computeCodexAuthSig,
   conversationScopeKey,
   createLifecycleSyncController,
   decideGroupLifecycleSync,
   enqueueBoardSettingsUpdate,
+  formatDispatchCliPrefix,
   isValidConversationId,
   mergeActiveTurnIntoSessions,
   readActiveTurn,
@@ -27,6 +29,7 @@ const {
   resolveBoundConversationId,
   resolveLoopbackLsOrigin,
   runSessionCleanupAction,
+  triggerQuotaRefresh,
 } = await import('./main.mjs');
 await import('./app.js');
 const renderMarkdown = globalThis.__codexRenderMarkdown;
@@ -36,6 +39,10 @@ const stripLeadVerdictPrefix = globalThis.__councilStripLeadPrefix;
 const fmtCompactAge = globalThis.__councilFmtCompactAge;
 const refreshCompactAgeNodes = globalThis.__councilRefreshCompactAgeNodes;
 const createBoardPollScheduler = globalThis.__councilCreatePollScheduler;
+const triggerCopyFeedback = globalThis.__councilTriggerCopyFeedback;
+const getBatchArchivableSessions = globalThis.__councilGetBatchArchivableSessions;
+const buildSessionMarkdownBrief = globalThis.__councilBuildMarkdownBrief;
+const createQuotaAutoRefreshController = globalThis.__councilCreateQuotaAutoRefreshController;
 
 test('Markdown renderer: GFM tables with escaped pipes & inline code, blockquotes, hr, ol/ul, and XSS safety', () => {
   const md = [
@@ -1350,4 +1357,673 @@ test('v4.4.1 Frontend zero-wakeup poll scheduler: 0x0 boot, hidden A->B->C, F1-F
   await sched.poll(false, { isBackground: true });
   assert.equal(reloaded, true);
   assert.equal(clock.activeTimerCount(), 0);
+});
+
+test('v4.5.0 R02/R03/R05/R06: 30d retention expiry, orphan conclude guard, strict convId, batch archive eligibility & single-call sync batching', async () => {
+  const convA = '11111111-1111-4111-8111-111111111111';
+  assert.equal(isValidConversationId('deadbeef'), false, 'Short hex strings must not pass strict UUID/v1 validation');
+  assert.equal(isValidConversationId(convA), true);
+
+  const td = mkdtempSync(join(tmpdir(), 'council-board-v45-r02-'));
+  try {
+    const paths = resolveDataPaths(td);
+    const nowSec = 1_800_000_000;
+    const rows = [
+      // Expired >30d dialogue + recent orphan conclude pointing to it -> BOTH must be dropped!
+      {
+        ts: nowSec - 31 * 86400,
+        dispatch_id: 'd-expired',
+        mode: 'discuss',
+        status: 'ok',
+        session_id: 'sid-orphan',
+        root_session_id: 'sid-orphan',
+        agy_conversation_id: convA,
+        title: '[研讨] 过期议题',
+        prompt: 'old',
+        response: 'old',
+      },
+      {
+        ts: nowSec - 60,
+        dispatch_id: 'c-orphan',
+        based_on_dispatch_id: 'd-expired',
+        mode: 'conclude',
+        verdict: 'agreed',
+        status: 'ok',
+        session_id: 'sid-orphan',
+        root_session_id: 'sid-orphan',
+        agy_conversation_id: convA,
+        response: '孤儿结论不应生成幽灵卡片',
+      },
+      // Failed-only group (0 ok dialogue turns) + accidental conclude -> conclude must NOT mark failed group as agreed!
+      {
+        ts: nowSec - 50,
+        dispatch_id: 'd-failed-only',
+        mode: 'discuss',
+        status: 'error',
+        session_id: 'sid-fail-only',
+        root_session_id: 'sid-fail-only',
+        agy_conversation_id: convA,
+        title: '[研讨] 仅失败轮次',
+        prompt: 'p',
+        response: '',
+        error: 'failed',
+      },
+      {
+        ts: nowSec - 45,
+        dispatch_id: 'c-on-failed',
+        mode: 'conclude',
+        verdict: 'agreed',
+        status: 'ok',
+        session_id: 'sid-fail-only',
+        root_session_id: 'sid-fail-only',
+        agy_conversation_id: convA,
+        response: '不应生效',
+      },
+      // Expiring-soon valid group (at 30d - 10s)
+      {
+        ts: nowSec - 30 * 86400 + 10,
+        dispatch_id: 'd-soon',
+        mode: 'discuss',
+        status: 'ok',
+        session_id: 'sid-soon',
+        root_session_id: 'sid-soon',
+        agy_conversation_id: convA,
+        title: '[研讨] 即将到期议题',
+        prompt: 'p',
+        response: 'r',
+      },
+    ];
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+    const parsedNow = readSessions(null, paths, nowSec);
+    assert.deepEqual(
+      parsedNow.sessions.map((s) => s.rootSessionId),
+      ['sid-fail-only', 'sid-soon'],
+      'Orphan conclude without surviving dialogue turn must never materialize a phantom topic'
+    );
+    assert.equal(parsedNow.sessions[0].activeVerdict, null, 'Failed-only group must reject conclude');
+    assert.equal(parsedNow.nextExpirySec, (nowSec - 30 * 86400 + 10) + 30 * 86400);
+
+    // R03: Advancing 15s past nextExpirySec drops sid-soon without any file write!
+    const parsedLater = readSessions(null, paths, nowSec + 15);
+    assert.deepEqual(parsedLater.sessions.map((s) => s.rootSessionId), ['sid-fail-only']);
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+
+  // R05: Batch archive eligibility strictly selects only non-selected, settled (agreed/compromise), non-failed, non-shared, non-live topics
+  const candidates = [
+    { rootSessionId: 'sel-current', activeVerdict: 'agreed', status: 'ok' },
+    { rootSessionId: 'ok-agreed', activeVerdict: 'agreed', status: 'ok', lastExecStatus: null },
+    { rootSessionId: 'ok-compromise', activeVerdict: 'compromise', status: 'ok', lastExecStatus: 'ok' },
+    { rootSessionId: 'skip-pending', activeVerdict: 'pending_user', status: 'ok' },
+    { rootSessionId: 'skip-unconcluded', activeVerdict: null, status: 'ok' },
+    { rootSessionId: 'skip-exec-err', activeVerdict: 'agreed', status: 'ok', lastExecStatus: 'timeout' },
+    { rootSessionId: 'skip-live', activeVerdict: 'agreed', status: 'ok', isLive: true },
+    { rootSessionId: 'skip-shared', activeVerdict: 'agreed', status: 'ok', isSharedRoot: true },
+    { rootSessionId: 'skip-archived', activeVerdict: 'agreed', status: 'ok', archived: true },
+  ];
+  const eligible = getBatchArchivableSessions(candidates, 'sel-current');
+  assert.deepEqual(
+    eligible.map((s) => s.rootSessionId),
+    ['ok-agreed', 'ok-compromise']
+  );
+
+  // R04/R06: Lifecycle controller batches multiple roots of the SAME conversation into ONE runCleanup({ sessionIds }) call and isolates per-item busy!
+  const clock = createFakeTimerHarness();
+  const batchPayloads = [];
+  const ctrl = createLifecycleSyncController({
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    resolveDataPaths: () => ({}),
+    readSettings: () => ({ auto_sync_lifecycle: true }),
+    getParsedHistoryAndQuota: () => ({
+      allSessions: ['r-1', 'r-2', 'r-3'].map((rid) => ({
+        rootSessionId: rid,
+        isLive: false,
+        archived: false,
+        hidden: false,
+        lifecycleSource: '',
+        agyConversationIds: [convA],
+      })),
+      knownDispatchIds: new Set(),
+    }),
+    listAllLiveActiveTurns: () => [],
+    getLsEnv: () => ({ lsOrigin: 'http://127.0.0.1:50000', csrfToken: 'tok', convsDir: '/tmp' }),
+    isConvsDirHealthy: () => true,
+    probeConversation: async () => ({ state: 'alive', archived: true }),
+    runCleanup: async (payload) => {
+      batchPayloads.push(payload);
+      return {
+        ok: false,
+        busy: true,
+        results: [
+          { session_id: 'r-1', ok: true, status: 'ok', exit_code: 0 },
+          { session_id: 'r-2', ok: false, status: 'remote_active', exit_code: 11 },
+          { session_id: 'r-3', ok: true, status: 'ok', exit_code: 0 },
+        ],
+      };
+    },
+  });
+  ctrl.start();
+  await clock.advance(4000);
+  assert.equal(batchPayloads.length, 1, '3 topics in convA must batch into a SINGLE runCleanup invocation');
+  assert.deepEqual(batchPayloads[0].sessionIds, ['r-1', 'r-2', 'r-3']);
+  assert.deepEqual(ctrl.getDebugSnapshot().pendingRoots, ['r-2'], 'Only busy r-2 should remain scheduled for fast retry');
+});
+
+test('v4.5.0 R08/R15: BigInt auth_sig detection, hidden zero-probe guarantee, and out-of-order stale response rejection', async () => {
+  const td = mkdtempSync(join(tmpdir(), 'council-board-v45-auth-'));
+  try {
+    const codexHome = join(td, 'codex_home');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(codexHome, { recursive: true });
+    const authFile = join(codexHome, 'auth.json');
+    writeFileSync(authFile, '{"account":"A"}\n');
+    const envObj = { CODEX_HOME: codexHome };
+    const sigA = computeCodexAuthSig(envObj);
+    assert.match(sigA, /^\d+:\d+$/);
+
+    const paths = resolveDataPaths(td);
+    const convA = '11111111-1111-4111-8111-111111111111';
+    writeFileSync(
+      paths.quotaFile,
+      JSON.stringify({
+        checked_at: Date.now() / 1000,
+        auth_sig: sigA,
+        account_fp: 'fpa',
+        account_label: 'a@example.com',
+        plan_type: 'team',
+      })
+    );
+    const st1 = buildBoardState('', paths, () => false, {
+      conversationId: convA,
+      strictConversationScope: true,
+      env: envObj,
+    });
+    assert.equal(st1.quotaStale, false);
+    assert.equal(st1.authSwitched, false);
+    assert.equal(st1.quota.account_label, 'a@example.com');
+    assert.ok(!st1.cliPrefix.includes('$COUNCIL_PY'), 'cliPrefix must be a directly runnable command');
+    assert.ok(formatDispatchCliPrefix().includes('council_dispatch.py'));
+
+    // External switch to Account B updates auth.json -> ETag MUST invalidate immediately and hide stale Account A quota!
+    writeFileSync(authFile, '{"account":"B_switched_payload"}\n');
+    const sigB = computeCodexAuthSig(envObj);
+    assert.notEqual(sigA, sigB);
+    const st2 = buildBoardState(st1.etag, paths, () => false, {
+      conversationId: convA,
+      strictConversationScope: true,
+      env: envObj,
+    });
+    assert.equal(st2.unchanged, false, 'auth.json change must immediately bust /api/state ETag');
+    assert.equal(st2.authSwitched, true);
+    assert.equal(st2.quotaStale, true);
+    assert.equal(st2.quota, null, 'Stale Account A quota must not display after switching to Account B');
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+
+  // R15 & R08 controller tests: hidden pane makes 0 calls; visible pane refreshes; stale Account A response dropped after switch to Account B
+  let hidden = true;
+  let currentSig = '100:10';
+  let nowMs = 1_000_000;
+  const refreshCalls = [];
+  const applied = [];
+  let pendingResolvers = [];
+
+  const qCtrl = createQuotaAutoRefreshController({
+    isHidden: () => hidden,
+    getAuthSig: () => currentSig,
+    now: () => nowMs,
+    requestRefresh: () => {
+      refreshCalls.push(currentSig);
+      return new Promise((resolve) => {
+        pendingResolvers.push(resolve);
+      });
+    },
+    onApplied: (data, meta) => {
+      applied.push({ data, meta });
+    },
+  });
+
+  // R15: Hidden pane -> zero /api/refresh-quota calls!
+  assert.equal(await qCtrl.maybeRefresh({ authSig: currentSig, quotaStale: true }), false);
+  assert.equal(refreshCalls.length, 0);
+
+  // Visible pane starts refresh #1 for sig '100:10'
+  hidden = false;
+  const p1 = qCtrl.maybeRefresh({ authSig: '100:10', quotaStale: true });
+  assert.equal(refreshCalls.length, 1);
+
+  // Mid-flight, user switches to sig '200:20' and refresh #2 starts!
+  currentSig = '200:20';
+  const p2 = qCtrl.maybeRefresh({ authSig: '200:20', quotaStale: true });
+  assert.equal(refreshCalls.length, 2);
+
+  // Stale refresh #1 resolves first -> MUST be dropped!
+  pendingResolvers[0]({ ok: true, authSig: '100:10', quota: { account_fp: 'oldA', auth_sig: '100:10' } });
+  await p1;
+  assert.equal(applied.length, 0, 'Out-of-order response from old account must never overwrite switched account');
+
+  // Fresh refresh #2 resolves -> applied cleanly!
+  pendingResolvers[1]({ ok: true, authSig: '200:20', quota: { account_fp: 'newB', auth_sig: '200:20' } });
+  await p2;
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].data.quota.account_fp, 'newB');
+});
+
+test('v4.5.0 R13/R14/R16: Rich safe Markdown (links, file chips, code-head, tasks, nested lists, cross-token bold) & WeakMap copy safety', () => {
+  const md = [
+    '**修复 `a*b` 的计算逻辑**',
+    '',
+    '参考 [官方仓库](https://github.com/NathanielbeeLee/model-council) 与本地文件 [rules/AGENTS.md](/Users/demo/model-council/rules/AGENTS.md#L33) 以及危险链接 [点我](javascript:alert(1)) [数据](data:text/html,<script>1</script>)。',
+    '',
+    '算式 `2*3*4` 与正文 2*3*4 不误判，但支持 *轻量斜体* 与 ~~废弃方案~~。',
+    '',
+    '- [x] 已完成 **核心锁改造**',
+    '- [ ] 待验证跨平台 CI',
+    '  - 子项一 `python 3.9`',
+    '  - 子项二 `python 3.12`',
+    '',
+    '```c++',
+    'int main() { return 0; }',
+    '```',
+    '',
+    '```ts',
+    'const streaming = true;',
+  ].join('\r\n');
+
+  const html = renderMarkdown(md);
+  // R14: Cross-token bold containing `*` inside backticks
+  assert.ok(html.includes('<p class="md-subhead"><strong>修复 <code>a*b</code> 的计算逻辑</strong></p>'), html);
+  // R13: External https link + clickable local file chip + zero javascript:/data: anchors
+  assert.ok(
+    html.includes('<a class="md-link" href="https://github.com/NathanielbeeLee/model-council" target="_blank" rel="noopener noreferrer">官方仓库</a>'),
+    html
+  );
+  assert.ok(
+    html.includes('<button type="button" class="md-file-ref" data-copy-text="/Users/demo/model-council/rules/AGENTS.md:33"'),
+    html
+  );
+  assert.ok(html.includes('<code>rules/AGENTS.md:33</code></button>'), html);
+  assert.ok(!html.includes('href="javascript:'), 'javascript: scheme must never render an anchor');
+  assert.ok(!html.includes('href="data:'), 'data: scheme must never render an anchor');
+
+  // Arithmetic 2*3*4 untouched while *italic* and ~~del~~ work
+  assert.ok(html.includes('2*3*4'), html);
+  assert.ok(html.includes('<em>轻量斜体</em>'), html);
+  assert.ok(html.includes('<del>废弃方案</del>'), html);
+
+  // Task items + 2-level nested list + c++ code block + unclosed streaming ts fence
+  assert.ok(html.includes('class="md-task-box checked"'), html);
+  assert.ok(html.includes('<ul><li>子项一 <code>python 3.9</code></li><li>子项二 <code>python 3.12</code></li></ul>'), html);
+  assert.ok(html.includes('<div class="code-block"><div class="code-head"><span class="code-lang">c++</span><button type="button" class="btn-code-copy"'), html);
+  assert.ok(html.includes('<span class="code-lang">ts</span>') && html.includes('const streaming = true;'), html);
+
+  // R16: WeakMap copy feedback preserves child <code> DOM on rich buttons and never sticks on '已复制' during rapid double-click
+  const scheduled = new Map();
+  const fakeSchedule = (k, fn) => scheduled.set(k, fn);
+
+  const plainBtn = {
+    textContent: '复制',
+    children: [],
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
+  };
+  triggerCopyFeedback(plainBtn, fakeSchedule);
+  assert.equal(plainBtn.textContent, '已复制');
+  // Rapid second click BEFORE timer fires must remember original '复制', NOT '已复制'!
+  const resetPlain = triggerCopyFeedback(plainBtn, fakeSchedule);
+  resetPlain();
+  assert.equal(plainBtn.textContent, '复制');
+
+  const childCodeNode = { tagName: 'CODE', textContent: 'rules/AGENTS.md:33' };
+  const attrs = new Map();
+  const fileChipBtn = {
+    textContent: 'rules/AGENTS.md:33',
+    children: [childCodeNode],
+    setAttribute: (k, v) => attrs.set(k, v),
+    removeAttribute: (k) => attrs.delete(k),
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
+  };
+  const resetChip = triggerCopyFeedback(fileChipBtn, fakeSchedule);
+  assert.equal(fileChipBtn.children[0], childCodeNode, 'Child <code> node must remain intact');
+  assert.equal(fileChipBtn.textContent, 'rules/AGENTS.md:33', 'Rich button textContent must not be overwritten');
+  assert.equal(attrs.get('data-copied'), ' ✓ 已复制');
+  resetChip();
+  assert.equal(attrs.has('data-copied'), false);
+
+  // Exported Markdown brief excludes email, account_fp, and full host path
+  const brief = buildSessionMarkdownBrief({
+    title: '[架构压测] v4.5 全链路优化',
+    mode: 'plan-audit',
+    workspaceName: 'model-council',
+    workdir: '/Users/secret_user/private/model-council',
+    accountFp: '9e4859c8',
+    accountLabel: 'secret@example.com',
+    callerModel: 'Gemini 4 Carbon',
+    callerEffort: 'high',
+    model: 'gpt-6.3-astra',
+    effort: 'high',
+    dialogueRounds: 1,
+    activeVerdict: 'agreed',
+    activeConclusion: { text: '采用 O(1) 追加与单连接批量归档。' },
+    turns: [
+      {
+        roundNumber: 1,
+        phase: '架构压测',
+        status: 'ok',
+        callerModel: 'Gemini 4 Carbon',
+        callerEffort: 'high',
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+        prompt: '请核验锁顺序',
+        response: '锁顺序安全无死锁。',
+      },
+    ],
+  });
+  assert.ok(brief.includes('# v4.5 全链路优化'));
+  assert.ok(brief.includes('采用 O(1) 追加与单连接批量归档。'));
+  assert.ok(!brief.includes('secret@example.com'));
+  assert.ok(!brief.includes('9e4859c8'));
+  assert.ok(!brief.includes('/Users/secret_user'));
+});
+
+test('v4.5.0 Post-Review P1-09 / P2-01 / P2-02 / P2-03 / P2-06 hardening assertions', async () => {
+  const convA = '11111111-1111-4111-8111-111111111111';
+  const convB = '22222222-2222-4222-8222-222222222222';
+  const td = mkdtempSync(join(tmpdir(), 'council-board-v45-postrev-'));
+  try {
+    const codexHome = join(td, 'codex_home');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(join(codexHome, 'auth.json'), '{"acct":"current"}\n');
+    const envObj = { CODEX_HOME: codexHome };
+    const paths = resolveDataPaths(td);
+
+    // P1-09: Legacy quota.json without `auth_sig` MUST NOT display unverified account data when auth.json exists
+    writeFileSync(
+      paths.quotaFile,
+      JSON.stringify({
+        checked_at: Date.now() / 1000,
+        account_fp: 'legacyfp',
+        account_label: 'legacy@example.com',
+        plan_type: 'plus',
+      })
+    );
+    // P2-02: Orphan conclude carrying convB on a root owned solely by convA MUST NOT mark convA's group as isSharedRoot
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rows = [
+      {
+        ts: nowSec - 20,
+        dispatch_id: 'd-only-a',
+        mode: 'discuss',
+        status: 'ok',
+        session_id: 'sid-pure-a',
+        root_session_id: 'sid-pure-a',
+        agy_conversation_id: convA,
+        title: '[研讨] 纯 A 议题',
+        prompt: 'p',
+        response: 'r',
+      },
+      {
+        ts: nowSec - 10,
+        dispatch_id: 'c-rogue-b',
+        mode: 'conclude',
+        verdict: 'agreed',
+        status: 'ok',
+        session_id: 'sid-pure-a',
+        root_session_id: 'sid-pure-a',
+        agy_conversation_id: convB,
+        response: '不应污染共享根状态',
+      },
+    ];
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+    const st = buildBoardState('', paths, () => false, {
+      conversationId: convA,
+      strictConversationScope: true,
+      env: envObj,
+    });
+    assert.equal(st.quotaStale, true, 'Legacy quota cache missing auth_sig must be marked stale');
+    assert.equal(st.quota, null, 'Unverified legacy quota cache must be hidden until refreshed');
+    assert.equal(st.sessions.length, 1);
+    assert.equal(st.sessions[0].isSharedRoot, false, 'Orphan cross-conv conclude must not mark convA root as shared');
+
+    // Round-2 P1-02: If `/api/refresh-quota` hits dispatch busy (`code === 11`) while unsigned legacy quota.json sits on disk,
+    // `triggerQuotaRefresh` AND `createQuotaAutoRefreshController` MUST still return/keep `quota: null` (never resurrect legacy account!)
+    const busyRefreshRes = await triggerQuotaRefresh(
+      '',
+      paths,
+      async () => ({ code: 11, stdout: '', stderr: 'busy' }),
+      envObj
+    );
+    assert.equal(busyRefreshRes.busy, true);
+    assert.equal(busyRefreshRes.quota, null, 'triggerQuotaRefresh must never return unsigned legacy quota on busy exit=11');
+
+    let appliedBusyQuota = 'unset';
+    const autoQ = createQuotaAutoRefreshController({
+      isHidden: () => false,
+      getAuthSig: () => st.authSig,
+      requestRefresh: async () => ({
+        ok: true,
+        busy: true,
+        authSig: st.authSig,
+        // Even if a buggy caller injected unsigned quota, controller strips it!
+        quota: { account_fp: 'legacyfp', account_label: 'legacy@example.com' },
+      }),
+      onApplied: (d) => {
+        appliedBusyQuota = d.quota;
+      },
+    });
+    await autoQ.maybeRefresh({ authSig: st.authSig, quotaStale: true });
+    assert.equal(appliedBusyQuota, null, 'Frontend auto-refresh controller must strip unsigned quota payloads');
+
+    // Round-2 P1-05 parity fixture: agreed conclusion followed by `resume -s workspace-write --phase 执行磋商` clears activeVerdict in Node too!
+    const parityRows = [
+      ...rows.slice(0, 1),
+      {
+        ts: nowSec - 9,
+        dispatch_id: 'c-valid-a',
+        based_on_dispatch_id: 'd-only-a',
+        mode: 'conclude',
+        verdict: 'agreed',
+        status: 'ok',
+        session_id: 'sid-pure-a',
+        root_session_id: 'sid-pure-a',
+        agy_conversation_id: convA,
+        response: '已达成共识',
+      },
+      {
+        ts: nowSec - 5,
+        dispatch_id: 'd-reconsult-a',
+        mode: 'resume',
+        phase: '执行磋商',
+        sandbox: 'workspace-write',
+        status: 'ok',
+        session_id: 'sid-pure-a',
+        root_session_id: 'sid-pure-a',
+        agy_conversation_id: convA,
+        title: '[研讨] 纯 A 议题',
+        prompt: 'reconsult',
+        response: 'reopened',
+      },
+    ];
+    writeFileSync(paths.historyFile, parityRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    const stReconsult = buildBoardState('', paths, () => false, {
+      conversationId: convA,
+      strictConversationScope: true,
+      env: envObj,
+    });
+    assert.equal(stReconsult.sessions[0].activeVerdict, null, 'Write-mode 执行磋商 must clear activeVerdict in Node');
+
+    // P2-03: runSessionCleanupAction forwards `--only-settled` when `onlySettled: true` is passed for archive
+    let capturedArgs = null;
+    const actRes = await runSessionCleanupAction(
+      {
+        sessionIds: ['sid-pure-a'],
+        action: 'archive',
+        onlySettled: true,
+        conversationId: convA,
+      },
+      'manual',
+      '2.5',
+      paths,
+      async (args) => {
+        capturedArgs = args;
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            results: [{ session_id: 'sid-pure-a', root_session_id: 'sid-pure-a', ok: true, status: 'ok' }],
+          }),
+          stderr: '',
+        };
+      }
+    );
+    assert.equal(actRes.ok, true);
+    assert.ok(capturedArgs && capturedArgs.includes('--only-settled'), 'onlySettled must pass --only-settled to Python');
+
+    // Round-3 P1-06a: `cancelVerifiedActiveTurn` MUST honor `state === 'cancelling'` extra 25-tick saving grace window
+    // and avoid force-killing when Python finishes saving within the grace window!
+    mkdirSync(paths.activeDir, { recursive: true });
+    mkdirSync(paths.locksDir, { recursive: true });
+    const convKey = conversationScopeKey(convA);
+    const activeTurnFile = join(paths.activeDir, `turn-${convKey}.json`);
+    const lockTurnFile = join(paths.locksDir, `dispatch-${convKey}.lock`);
+    const fakePid = 424242;
+    writeFileSync(
+      activeTurnFile,
+      JSON.stringify({
+        dispatch_id: 'did-cancelling-grace',
+        pid: fakePid,
+        mode: 'discuss',
+        state: 'cancelling',
+        activity: '正在保存已生成内容并安全终止…',
+        session_id: 'sid-grace',
+        root_session_id: 'sid-grace',
+        agy_conversation_id: convA,
+        started_at: nowSec - 3,
+        updated_at: nowSec,
+      })
+    );
+    writeFileSync(lockTurnFile, `L pid=${fakePid} dispatch_id=did-cancelling-grace phase=discuss\n`);
+    let waitTicks = 0;
+    let alive = true;
+    let forceKillCount = 0;
+    const baseTicks = process.platform === 'win32' ? 28 : 8;
+    const cancelRes = cancelVerifiedActiveTurn(
+      { dispatchId: 'did-cancelling-grace', conversationId: convA, enforceConversationScope: true },
+      paths,
+      () => alive,
+      {
+        inspectCmdLine: () => 'python3 /path/to/council_dispatch.py discuss',
+        onWaitTick: () => {
+          waitTicks += 1;
+          // Finish saving 6 ticks INTO the extra `state === 'cancelling'` grace window!
+          if (waitTicks >= baseTicks + 6) {
+            alive = false;
+          }
+        },
+        killProcess: () => {
+          forceKillCount += 1;
+          return { status: 0 };
+        },
+      }
+    );
+    assert.equal(cancelRes.ok, true);
+    assert.equal(waitTicks, baseTicks + 6, 'isSavingCancellation() must read targetActiveFile and extend grace ticks');
+    assert.equal(forceKillCount, 0, 'Process exiting during saving grace window must NOT be force-killed');
+
+    // Round-3 P1-06b: Dead-PID `recover-<did>.json` snapshot appears immediately in `buildBoardState` even before Python folds it!
+    writeFileSync(
+      join(paths.activeDir, 'recover-did-killed-midlock.json'),
+      JSON.stringify({
+        pid: 777777,
+        ts: nowSec,
+        record: {
+          ts: nowSec,
+          dispatch_id: 'did-killed-midlock',
+          mode: 'discuss',
+          status: 'interrupted',
+          turn_started: true,
+          session_id: 'sid-recovered-ui',
+          root_session_id: 'sid-recovered-ui',
+          agy_conversation_id: convA,
+          title: '[研讨] 锁繁忙期间中断恢复',
+          prompt: 'q',
+          response: '已通过恢复日志兜底保留',
+          error: 'interrupted_by_signal',
+        },
+      })
+    );
+    const stWithRec = buildBoardState('', paths, () => false, {
+      conversationId: convA,
+      strictConversationScope: true,
+      env: envObj,
+    });
+    assert.ok(
+      stWithRec.sessions.some((s) => s.rootSessionId === 'sid-recovered-ui'),
+      'Dead-PID recover-*.json must materialize immediately on the board'
+    );
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+
+  // P2-01: Percent-encoded NUL/control placeholder in file:/// URI must be rejected and NEVER expand code-block placeholders
+  const maliciousMd = [
+    '查看 [伪造文件](file:///tmp/%00CODEBLOCK_0%00.py) 链接',
+    '',
+    '```js',
+    'const onlyOneBlock = 1;',
+    '```',
+  ].join('\n');
+  const safeHtml = renderMarkdown(maliciousMd);
+  assert.equal((safeHtml.match(/class="code-block"/g) || []).length, 1, 'Percent-encoded NUL must never duplicate code blocks');
+  assert.ok(!safeHtml.includes('data-copy-text="/tmp/'), 'Control-char file URI must not become a file-ref button');
+
+  // P2-06: Hiding pane while copy feedback transient timer is pending immediately runs onCancel reset so button never sticks on '已复制'
+  const clock = createFakeTimerHarness();
+  let hidden = false;
+  const sched = createBoardPollScheduler({
+    isHidden: () => hidden,
+    getConversationId: () => convA,
+    onConversationChanged: () => {},
+    hasActiveTurn: () => false,
+    tickLive: () => {},
+    refreshAges: () => {},
+    fetchState: async () => ({ ok: true, status: 200, json: async () => ({ unchanged: true, conversationId: convA }) }),
+    applyPayload: () => ({ reloaded: false, changed: false }),
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+  });
+  await sched.start();
+  const btn = {
+    textContent: '复制',
+    children: [],
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
+  };
+  triggerCopyFeedback(btn, sched.scheduleTransient);
+  assert.equal(btn.textContent, '已复制');
+  hidden = true;
+  sched.wakeIfVisible(); // parks & cancels transient timers -> must trigger onCancel reset!
+  assert.equal(btn.textContent, '复制', 'Hiding pane must reset transient copy feedback immediately');
 });

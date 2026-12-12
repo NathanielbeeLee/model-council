@@ -106,15 +106,16 @@
       </div>
 
       <div class="active-strip hidden" id="active-banner" role="status" aria-live="polite"></div>
+      <div class="op-toast hidden" id="op-toast" role="status" aria-live="polite"></div>
     </header>
 
     <main class="workspace" id="workspace">
       <aside class="sidebar" id="sidebar" aria-label="议题列表">
         <nav class="filter-bar" id="mode-tabs" role="tablist">
           <button class="filter-tab active" data-mode="all" type="button">全部 <span id="cnt-all" class="filter-cnt">0</span></button>
-          <button class="filter-tab" data-mode="discuss" type="button">研讨</button>
-          <button class="filter-tab" data-mode="run" type="button">编码</button>
-          <button class="filter-tab" data-mode="review" type="button">终审</button>
+          <button class="filter-tab" data-mode="discuss" type="button">研讨 <span id="cnt-discuss" class="filter-cnt"></span></button>
+          <button class="filter-tab" data-mode="run" type="button">编码 <span id="cnt-run" class="filter-cnt"></span></button>
+          <button class="filter-tab" data-mode="review" type="button">终审 <span id="cnt-review" class="filter-cnt"></span></button>
           <button class="filter-tab hidden" data-mode="archived" id="tab-archived" type="button">归档 <span id="cnt-arch" class="filter-cnt">0</span></button>
         </nav>
         <div class="session-list" id="session-list"></div>
