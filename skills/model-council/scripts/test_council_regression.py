@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -2182,6 +2184,262 @@ class CodexDispatchV23Tests(unittest.TestCase):
         self.assertEqual(meta_rec.get("agy_conversation_id"), conv_a)
         self.assertFalse(snap_file.exists(), "Folded recovery snapshot must be unlinked cleanly")
         self.assertIn("rec-did-18", cd.HISTORY_FILE.read_text(encoding="utf-8"))
+
+    def test_v46_retry_wait_show_quota_recovery_and_transient_network_retry(self) -> None:
+        conv_a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        conv_b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        log_file = self.td / "v46_rpc_log.jsonl"
+        fake_codex = self.td / "fake_codex_v46.py"
+        fake_codex.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, os, sys, time
+                if "--version" in sys.argv:
+                    print("0.177.1")
+                    sys.exit(0)
+                scenario = os.environ.get("V46_SCENARIO", "ok")
+                log_path = {str(log_file)!r}
+                turn_calls = 0
+
+                def rec(method, params):
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({{"scenario": scenario, "method": method, "params": params}}, ensure_ascii=False) + "\\n")
+
+                for raw in sys.stdin:
+                    msg = json.loads(raw)
+                    mid = msg.get("id")
+                    method = msg.get("method")
+                    params = msg.get("params") or {{}}
+                    if method in ("initialize", "thread/name/set"):
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{}}}}), flush=True)
+                    elif method == "account/read":
+                        email = "acctB@example.com" if scenario in ("acct_b_ok", "same_acct_recovered_b") else "acctA@example.com"
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"account": {{"type": "chatgpt", "email": email, "planType": "team"}}}}}}), flush=True)
+                    elif method == "account/rateLimits/read":
+                        used = 100 if scenario == "preflight_exhausted" else 12
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"ordinaryUsageAllowed": used < 100, "rateLimits": {{"limitId": "codex", "primary": {{"usedPercent": used}}}}}}}}), flush=True)
+                    elif method == "model/list":
+                        if scenario == "acct_b_ok":
+                            models = [{{"id": "gpt-6.2-sol", "isDefault": True, "supportedReasoningEfforts": [{{"reasoningEffort": "high"}}]}}]
+                        else:
+                            models = [
+                                {{"id": "gpt-6.3-astra", "isDefault": True, "supportedReasoningEfforts": [{{"reasoningEffort": "high"}}]}},
+                                {{"id": "gpt-6.2-sol", "supportedReasoningEfforts": [{{"reasoningEffort": "high"}}]}},
+                            ]
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"data": models}}}}), flush=True)
+                    elif method == "thread/read":
+                        rec(method, params)
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": params.get("threadId"), "cwd": {str(self.td)!r}}}}}}}), flush=True)
+                    elif method == "thread/start":
+                        rec(method, params)
+                        if scenario == "thread_start_error":
+                            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "error": {{"code": -32000, "message": "temporary upstream 503"}}}}), flush=True)
+                        else:
+                            tid = "01a26c00-0000-7000-8000-000000000002" if scenario == "acct_b_ok" else "01a26c00-0000-7000-8000-000000000001"
+                            print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": tid}}}}}}), flush=True)
+                    elif method == "thread/resume":
+                        rec(method, params)
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"thread": {{"id": params.get("threadId")}}}}}}), flush=True)
+                    elif method == "turn/start":
+                        turn_calls += 1
+                        rec(method, params)
+                        tid = params.get("threadId")
+                        turn_id = f"turn-{{turn_calls}}"
+                        print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"turn": {{"id": turn_id}}}}}}), flush=True)
+                        if scenario == "midturn_quota":
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": tid, "turnId": turn_id, "itemId": "i1", "delta": "部分检查进展"}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "failed", "error": {{"message": "Your workspace is out of credits.", "codexErrorInfo": "usageLimitExceeded"}}}}}}}}), flush=True)
+                        elif scenario == "transient_net_then_ok":
+                            if turn_calls == 1:
+                                print(json.dumps({{"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {{"threadId": tid, "turnId": turn_id, "itemId": "i1", "delta": "初步分析"}}}}), flush=True)
+                                print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "failed", "error": {{"message": "503 Service Unavailable: stream disconnected"}}}}}}}}), flush=True)
+                            else:
+                                print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "i2", "type": "agentMessage", "text": "TRANSIENT_RECOVERY_OK"}}}}}}), flush=True)
+                                print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed"}}}}}}), flush=True)
+                        elif scenario == "slow_for_wait":
+                            time.sleep(1.5)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "iw", "type": "agentMessage", "text": "WAIT_COLLECTED_RESULT_OK"}}}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed"}}}}}}), flush=True)
+                        else:
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": tid, "turnId": turn_id, "item": {{"id": "if", "type": "agentMessage", "text": f"RETRY_COMPLETED_{{scenario}}"}}}}}}), flush=True)
+                            print(json.dumps({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": turn_id, "status": "completed"}}}}}}), flush=True)
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        # 1) Same-account quota recovery: --prev-account with SAME fp MUST return EXIT_OK when exhausted=False!
+        env_q_ex = self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="preflight_exhausted", ANTIGRAVITY_CONVERSATION_ID=conv_a)
+        rq_ex = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "quota", "--refresh"],
+            env=env_q_ex, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(rq_ex.returncode, cd.EXIT_QUOTA_EXHAUSTED, rq_ex.stdout + rq_ex.stderr)
+        m_fp = re.search(r"^account_fp:\s*(\S+)", rq_ex.stdout, re.MULTILINE)
+        self.assertIsNotNone(m_fp)
+        acct_a_fp = m_fp.group(1)
+
+        env_q_same_ok = self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="ok", ANTIGRAVITY_CONVERSATION_ID=conv_a)
+        rq_rec = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "quota", "--refresh", "--prev-account", acct_a_fp],
+            env=env_q_same_ok, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(rq_rec.returncode, cd.EXIT_OK, rq_rec.stdout + rq_rec.stderr)
+        self.assertIn("account_switched: false", rq_rec.stdout)
+        self.assertIn("can_continue_gpt: true", rq_rec.stdout)
+
+        # 2) Pre-flight quota block -> no-duplicate retry when still exhausted -> Account B retry with model fallback & same root_session_id!
+        r_blk = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "-m", "gpt-6.3-astra", "--title", "[设计] 断点重试", "请审查状态机"],
+            env=env_q_ex, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_blk.returncode, cd.EXIT_QUOTA_EXHAUSTED, r_blk.stdout + r_blk.stderr)
+        self.assertIn("history_saved: true", r_blk.stdout)
+        self.assertIn("retry_hint:", r_blk.stdout)
+        blk_did = re.search(r"^dispatch_id:\s*(\S+)", r_blk.stdout, re.MULTILINE).group(1)
+        blk_root = re.search(r"^root_session_id:\s*(\S+)", r_blk.stdout, re.MULTILINE).group(1)
+        hist_count_before = len([l for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()])
+
+        # Retry while STILL exhausted with --no-record-preflight-quota must exit 10 WITHOUT duplicating history row
+        r_still_ex = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "retry", "--dispatch-id", blk_did, "--conversation", conv_a, "--initiated-by", "board_retry", "--no-record-preflight-quota"],
+            env=env_q_ex, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_still_ex.returncode, cd.EXIT_QUOTA_EXHAUSTED, r_still_ex.stdout + r_still_ex.stderr)
+        hist_count_after_ex = len([l for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()])
+        self.assertEqual(hist_count_after_ex, hist_count_before, "--no-record-preflight-quota must not spam duplicate rows")
+
+        # Cross-conversation retry must be rejected
+        r_cross = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "retry", "--dispatch-id", blk_did, "--conversation", conv_b],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="acct_b_ok", ANTIGRAVITY_CONVERSATION_ID=conv_b),
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_cross.returncode, cd.EXIT_USAGE)
+
+        # Switch to Account B (lacks gpt-6.3-astra -> gracefully falls back to gpt-6.2-sol) and retry!
+        env_b_ok = self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="acct_b_ok", ANTIGRAVITY_CONVERSATION_ID=conv_a)
+        r_ret_b = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "retry", "--dispatch-id", blk_did, "--conversation", conv_a, "--initiated-by", "board_retry"],
+            env=env_b_ok, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_ret_b.returncode, cd.EXIT_OK, r_ret_b.stdout + r_ret_b.stderr)
+        self.assertIn(f"root_session_id: {blk_root}", r_ret_b.stdout, "Retried Round 1 must stay grouped under original root_session_id")
+        self.assertIn(f"retried_from_dispatch_id: {blk_did}", r_ret_b.stdout)
+        self.assertIn("model: gpt-6.2-sol", r_ret_b.stdout)
+        self.assertIn("RETRY_COMPLETED_acct_b_ok", r_ret_b.stdout)
+
+        # Retrying already-superseded blk_did must be rejected
+        r_dup = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "retry", "--dispatch-id", blk_did, "--conversation", conv_a],
+            env=env_b_ok, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_dup.returncode, cd.EXIT_USAGE)
+
+        # 3) Mid-turn quota exhaustion on real UUID -> retry resumes SAME thread UUID!
+        r_mid = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "检查跨代恢复"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="midturn_quota", ANTIGRAVITY_CONVERSATION_ID=conv_a),
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_mid.returncode, cd.EXIT_QUOTA_EXHAUSTED, r_mid.stdout + r_mid.stderr)
+        mid_did = re.search(r"^dispatch_id:\s*(\S+)", r_mid.stdout, re.MULTILINE).group(1)
+        mid_sid = re.search(r"^session_id:\s*(\S+)", r_mid.stdout, re.MULTILINE).group(1)
+        log_file.unlink(missing_ok=True)
+        r_mid_ret = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "retry", "--dispatch-id", mid_did, "--conversation", conv_a],
+            env=env_b_ok, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_mid_ret.returncode, cd.EXIT_OK, r_mid_ret.stdout + r_mid_ret.stderr)
+        rpcs = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        resumed = [x for x in rpcs if x["method"] == "thread/resume"]
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0]["params"]["threadId"], mid_sid, "Mid-turn retry must resume the exact same Codex thread")
+        new_mid_did = re.search(r"^dispatch_id:\s*(\S+)", r_mid_ret.stdout, re.MULTILINE).group(1)
+
+        # `show` returns full response for owner conv and rejects cross-conv
+        r_show = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "show", "--dispatch-id", new_mid_did],
+            env=env_b_ok, capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(r_show.returncode, cd.EXIT_OK)
+        self.assertIn("RETRY_COMPLETED_acct_b_ok", r_show.stdout)
+        r_show_cross = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "show", "--dispatch-id", new_mid_did],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), ANTIGRAVITY_CONVERSATION_ID=conv_b),
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(r_show_cross.returncode, cd.EXIT_USAGE)
+
+        # 4) Write-mode started failed turn requires --allow-write-retry
+        r_w_fail = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "run", "-C", str(self.td), "-s", "workspace-write", "修改模块 A"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="midturn_quota", ANTIGRAVITY_CONVERSATION_ID=conv_a),
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_w_fail.returncode, cd.EXIT_QUOTA_EXHAUSTED)
+        w_did = re.search(r"^dispatch_id:\s*(\S+)", r_w_fail.stdout, re.MULTILINE).group(1)
+        r_w_blocked = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "retry", "--dispatch-id", w_did, "--conversation", conv_a],
+            env=env_b_ok, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_w_blocked.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_w_blocked.stderr)
+        r_w_ok = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "retry", "--dispatch-id", w_did, "--conversation", conv_a, "--allow-write-retry"],
+            env=env_b_ok, capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_w_ok.returncode, cd.EXIT_OK, r_w_ok.stdout + r_w_ok.stderr)
+
+        # 5) Pre-turn thread/start error is recorded in history with retry_hint & transient 503 auto-retries on read-only
+        r_pre_err = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "测试前置失败落盘"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="thread_start_error", ANTIGRAVITY_CONVERSATION_ID=conv_a),
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        self.assertEqual(r_pre_err.returncode, cd.EXIT_ERROR)
+        self.assertIn("history_saved: true", r_pre_err.stdout)
+        self.assertIn("retry_hint:", r_pre_err.stdout)
+
+        r_net_ok = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "测试网络瞬断自动续接"],
+            env=self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="transient_net_then_ok", ANTIGRAVITY_CONVERSATION_ID=conv_a),
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertEqual(r_net_ok.returncode, cd.EXIT_OK, r_net_ok.stdout + r_net_ok.stderr)
+        self.assertIn("TRANSIENT_RECOVERY_OK", r_net_ok.stdout)
+
+        # 6) Concurrent `quota` busy active info + `wait` collects completed result
+        env_slow = self._subproc_env(CODEX_CLI_PATH=str(fake_codex), V46_SCENARIO="slow_for_wait", ANTIGRAVITY_CONVERSATION_ID=conv_a)
+        p_slow = subprocess.Popen(
+            [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(self.td), "慢速任务"],
+            env=env_slow, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        try:
+            active_file = cd.active_file_for_conversation(conv_a)
+            for _ in range(40):
+                if active_file.is_file():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(active_file.is_file(), "Active turn file should exist while slow turn is running")
+            rq_busy = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "quota", "--refresh", "--lock-timeout", "0.2"],
+                env=env_slow, capture_output=True, text=True, encoding="utf-8", timeout=10,
+            )
+            self.assertEqual(rq_busy.returncode, cd.EXIT_LOCK_BUSY)
+            self.assertIn("active_dispatch_id:", rq_busy.stdout)
+            self.assertIn("wait_hint:", rq_busy.stdout)
+            act_did = re.search(r"^active_dispatch_id:\s*(\S+)", rq_busy.stdout, re.MULTILINE).group(1)
+
+            r_wait = subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "wait", "--dispatch-id", act_did, "--timeout", "15"],
+                env=env_slow, capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(r_wait.returncode, cd.EXIT_OK, r_wait.stdout + r_wait.stderr)
+            self.assertIn("WAIT_COLLECTED_RESULT_OK", r_wait.stdout)
+        finally:
+            p_slow.communicate(timeout=10)
 
 
 if __name__ == "__main__":

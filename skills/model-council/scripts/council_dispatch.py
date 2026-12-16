@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ModelCouncil (模型议会) — Official-direct Codex App-Server peer orchestrator for Antigravity (v4.5.0)."""
+"""ModelCouncil (模型议会) — Official-direct Codex App-Server peer orchestrator for Antigravity (v4.6.0)."""
 from __future__ import annotations
 
 import argparse
@@ -147,6 +147,36 @@ HARD_QUOTA_EXHAUSTED_HINTS = (
     "workspace_owner_usage_limit_reached",
     "workspace_member_usage_limit_reached",
 )
+TRANSIENT_NETWORK_ERROR_HINTS = (
+    "connection reset",
+    "econnreset",
+    "connection refused",
+    "econnrefused",
+    "connection aborted",
+    "broken pipe",
+    "unexpected eof",
+    "stream disconnected",
+    "stream closed",
+    "terminated mid-turn",
+    "exited unexpectedly",
+    "network error",
+    "network timeout",
+    "dns",
+    "tls",
+    "ssl",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "internal server error",
+    "server_error",
+    "overloaded",
+    "temporarily unavailable",
+    "upstream",
+    "socket hang up",
+    "timed out writing",
+    "json-rpc call",
+)
+TRANSIENT_HTTP_5XX_RE = re.compile(r"\b50[234]\b")
 HTTP_429_RE = re.compile(r"\b429\b")
 
 SECRET_PATTERNS = [
@@ -952,6 +982,11 @@ def _sanitize_record(record: dict[str, Any], now_ts: float) -> dict[str, Any]:
                 clean_rec[field] = redact(clean_rec[field])
     if isinstance(clean_rec.get("images"), list):
         clean_rec["images"] = [redact(str(x)) for x in clean_rec["images"]]
+    if isinstance(clean_rec.get("retry_spec"), dict):
+        rs = dict(clean_rec["retry_spec"])
+        if isinstance(rs.get("base_prompt"), str):
+            rs["base_prompt"] = redact(rs["base_prompt"])
+        clean_rec["retry_spec"] = rs
     return clean_rec
 
 
@@ -2318,6 +2353,7 @@ def select_model_and_effort_for_turn(
     has_images: bool,
     catalog_items: list[dict[str, Any]],
     settings: dict[str, Any] | None = None,
+    allow_model_fallback: bool = False,
 ) -> tuple[str, str]:
     """Unified model & effort resolver honoring CLI > settings.json > dynamic catalog cascade."""
     cfg = settings if isinstance(settings, dict) else load_settings()
@@ -2358,28 +2394,46 @@ def select_model_and_effort_for_turn(
             resolved_model = picked
         else:
             if req not in all_by_id:
-                avail = ", ".join(list(all_by_id.keys())[:10])
-                raise ValueError(
-                    f"Explicitly requested model '{req}' is not available on active account. Available: {avail}"
-                )
-            if has_images and req not in pool:
-                raise ValueError(f"Requested model '{req}' does not support image attachments (-i).")
-            resolved_model = req
-    else:
+                if allow_model_fallback:
+                    print(
+                        f"[model-council] requested model '{req}' unavailable on current account; falling back to active strategy.",
+                        file=sys.stderr,
+                    )
+                    requested_model = None
+                else:
+                    avail = ", ".join(list(all_by_id.keys())[:10])
+                    raise ValueError(
+                        f"Explicitly requested model '{req}' is not available on active account. Available: {avail}"
+                    )
+            elif has_images and req not in pool:
+                if allow_model_fallback:
+                    requested_model = None
+                else:
+                    raise ValueError(f"Requested model '{req}' does not support image attachments (-i).")
+            else:
+                resolved_model = req
+    if not resolved_model:
         strat = str(cfg.get("strategy") or "auto")
         if strat == "fixed":
             fixed_m = str(cfg.get("fixed_model") or "").strip()
             if not fixed_m or fixed_m not in all_by_id:
-                avail = ", ".join(list(all_by_id.keys())[:10])
-                raise ValueError(
-                    f"Configured fixed model '{fixed_m or '(empty)'}' is unavailable on active account "
-                    f"(available: {avail}). Update Model Strategy in Codex 协同记录 settings or pass -m."
-                )
-            if has_images and fixed_m not in pool:
-                raise ValueError(
-                    f"Configured fixed model '{fixed_m}' does not support image attachments (-i); pass -m or switch strategy."
-                )
-            resolved_model = fixed_m
+                if allow_model_fallback:
+                    resolved_model = _pick_best_family_in_catalog(KNOWN_FAMILIES, pool) or next(iter(pool.keys()))
+                else:
+                    avail = ", ".join(list(all_by_id.keys())[:10])
+                    raise ValueError(
+                        f"Configured fixed model '{fixed_m or '(empty)'}' is unavailable on active account "
+                        f"(available: {avail}). Update Model Strategy in Codex 协同记录 settings or pass -m."
+                    )
+            elif has_images and fixed_m not in pool:
+                if allow_model_fallback:
+                    resolved_model = _pick_best_family_in_catalog(KNOWN_FAMILIES, pool) or next(iter(pool.keys()))
+                else:
+                    raise ValueError(
+                        f"Configured fixed model '{fixed_m}' does not support image attachments (-i); pass -m or switch strategy."
+                    )
+            else:
+                resolved_model = fixed_m
         elif strat == "balanced" and is_coding_turn:
             is_balanced_coding = True
             sec_m = str(cfg.get("secondary_model") or "").strip()
@@ -2820,8 +2874,39 @@ def maybe_open_in_codex_desktop(thread_id: str, open_desktop: bool = False, ephe
         )
 
 
+def format_retry_hint(dispatch_id: str, allow_write_retry: bool = False) -> str:
+    extra = " --allow-write-retry" if allow_write_retry else ""
+    return f'"{sys.executable}" "{Path(__file__).resolve()}" retry --dispatch-id {dispatch_id}{extra}'
+
+
+def _is_missing_thread_rpc_err(err_payload: Any) -> bool:
+    err_obj = err_payload if isinstance(err_payload, dict) else {}
+    err_code = err_obj.get("code")
+    err_txt = json.dumps(err_payload, ensure_ascii=False)
+    low_err = err_txt.lower()
+    return (
+        err_code != -32601
+        and "method not found" not in low_err
+        and any(
+            k in low_err
+            for k in (
+                "thread not found",
+                "no rollout found",
+                "conversation not found",
+                "does not exist",
+            )
+        )
+    )
+
+
 def print_quota_exhausted_banner(
-    snap: dict[str, Any], session_id: str = "none", model: str = ""
+    snap: dict[str, Any],
+    session_id: str = "none",
+    model: str = "",
+    dispatch_id: str = "",
+    root_session_id: str = "",
+    history_saved: bool | None = None,
+    allow_write_retry: bool = False,
 ) -> None:
     model_flag = f" -m {model}" if model and model != "default" else ""
     print(f"[model-council] status=quota_exhausted exit={EXIT_QUOTA_EXHAUSTED}")
@@ -2838,10 +2923,20 @@ def print_quota_exhausted_banner(
     print(f"reasons: {', '.join(snap.get('exhausted_reasons') or ['limit_reached'])}")
     if session_id != "none":
         print(f"session_id: {session_id}")
+    if root_session_id:
+        print(f"root_session_id: {root_session_id}")
+    if dispatch_id:
+        print(f"dispatch_id: {dispatch_id}")
+    if history_saved is not None:
+        print(f"history_saved: {str(history_saved).lower()}")
+    if dispatch_id and history_saved:
+        print(f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=allow_write_retry)}")
     print(
-        "action_required: Prompt user whether to switch Codex account (wait 180s via schedule TimerCondition='any'); "
-        "on wakeup check `quota --refresh --prev-account "
-        f"{snap.get('account_fp')}{model_flag}` and inspect workspace state."
+        "action_required: Notify user that Codex quota is full and start 180s schedule(TimerCondition='any') "
+        "carrying the exact breakpoint checkpoint (dispatch_id, session_id, remaining task steps). "
+        "User may switch account and click '立即重试' in the ModelCouncil panel to resume immediately, "
+        "or on wakeup check `quota --refresh --prev-account "
+        f"{snap.get('account_fp')}{model_flag}` and resume seamlessly without dropping the task."
     )
 
 
@@ -2857,6 +2952,15 @@ def looks_like_hard_quota_exhaustion(err_text: str | None) -> bool:
         return False
     low = err_text.lower()
     return any(h in low for h in HARD_QUOTA_EXHAUSTED_HINTS)
+
+
+def looks_like_transient_network_error(err_text: str | None) -> bool:
+    if not err_text:
+        return False
+    low = err_text.lower()
+    if looks_like_hard_quota_exhaustion(low):
+        return False
+    return any(h in low for h in TRANSIENT_NETWORK_ERROR_HINTS) or bool(TRANSIENT_HTTP_5XX_RE.search(low))
 
 
 def _read_safe_utf8_file(raw_path: str, flag_name: str, max_bytes: int) -> tuple[str, str, int]:
@@ -3252,8 +3356,25 @@ def cmd_quota(args: argparse.Namespace) -> int:
             cached_any = load_quota_cache(max_age_sec=86400 * 7, target_model=args.model) or load_quota_cache(
                 max_age_sec=86400 * 7, target_model=None
             )
+            live_act = read_live_active_turn(agy_conv_id=q_conv_id or None)
             print("[model-council] mode=quota status=busy")
             print(f"busy_reason: {redact(str(busy_err))}")
+            if live_act:
+                act_did = str(live_act.get("dispatch_id") or "")
+                act_sid = str(live_act.get("session_id") or "")
+                act_retried = str(live_act.get("retried_from_dispatch_id") or "")
+                act_init = str(live_act.get("initiated_by") or "agent")
+                if act_did:
+                    print(f"active_dispatch_id: {act_did}")
+                if act_sid:
+                    print(f"active_session_id: {act_sid}")
+                if act_retried:
+                    print(f"active_retried_from: {act_retried}")
+                print(f"active_initiated_by: {act_init}")
+                if act_did:
+                    print(
+                        f'wait_hint: "{sys.executable}" "{Path(__file__).resolve()}" wait --dispatch-id {act_did}'
+                    )
             if cached_any:
                 if cached_any.get("account_label"):
                     print(f"account_label: {cached_any['account_label']}")
@@ -3274,7 +3395,7 @@ def cmd_quota(args: argparse.Namespace) -> int:
         if args.prev_account
         else False
     )
-    can_continue = (switched and (not snap["exhausted"])) if args.prev_account else (not snap["exhausted"])
+    can_continue = not snap["exhausted"]
     status = (
         "ok"
         if can_continue
@@ -3351,6 +3472,47 @@ def build_user_inputs(prompt_text: str, image_paths: list[str] | None) -> list[d
     return inputs
 
 
+def _build_retry_spec(
+    args: argparse.Namespace,
+    prompt_text: str,
+    review_target: dict[str, Any] | None,
+    resume_session_id: str | None,
+    base_prompt_for_retry: str | None = None,
+) -> dict[str, Any]:
+    spec: dict[str, Any] = {}
+    if getattr(args, "model", None):
+        spec["requested_model"] = str(args.model).strip()
+    if getattr(args, "effort", None):
+        spec["requested_effort"] = str(args.effort).strip()
+    if review_target is not None:
+        spec["review_target"] = review_target
+    ctx_paths = [
+        str(Path(p).expanduser().resolve())
+        for p in (getattr(args, "context_file", None) or [])
+        if str(p or "").strip()
+    ]
+    if ctx_paths:
+        spec["context_file_paths"] = ctx_paths
+    img_paths = [
+        str(Path(p).expanduser().resolve())
+        for p in (getattr(args, "image", None) or [])
+        if str(p or "").strip()
+    ]
+    if img_paths:
+        spec["image_paths"] = img_paths
+    if getattr(args, "with_mcp", False):
+        spec["with_mcp"] = True
+    if getattr(args, "with_docs_mcp", False):
+        spec["with_docs_mcp"] = True
+    if getattr(args, "keep_notify", False):
+        spec["keep_notify"] = True
+    if resume_session_id:
+        spec["resume_session_id"] = resume_session_id
+    if base_prompt_for_retry and base_prompt_for_retry.strip() and base_prompt_for_retry.strip() != (prompt_text or "").strip():
+        spec["base_prompt"] = redact(base_prompt_for_retry.strip())
+    return spec
+
+
 def dispatch_turn(
     args: argparse.Namespace,
     mode_label: str,
@@ -3358,6 +3520,15 @@ def dispatch_turn(
     sandbox: str,
     resume_session_id: str | None = None,
     review_target: dict[str, Any] | None = None,
+    *,
+    retried_from_dispatch_id: str | None = None,
+    initiated_by: str = "agent",
+    inherit_root_session_id: str | None = None,
+    base_prompt_for_retry: str | None = None,
+    skip_preflight_quota_history: bool = False,
+    allow_model_fallback: bool = False,
+    retry_fallback_fresh_thread: bool = False,
+    explicit_conversation_id: str | None = None,
 ) -> int:
     if getattr(args, "with_mcp", False) and getattr(args, "with_docs_mcp", False):
         print("[model-council] --with-mcp and --with-docs-mcp are mutually exclusive", file=sys.stderr)
@@ -3379,7 +3550,16 @@ def dispatch_turn(
     outbound_prompt_text = f"{safe_prompt_text}{context_appendix}" if context_appendix else safe_prompt_text
     has_images = bool(getattr(args, "image", None))
     audit = audit_reverse_proxy_risks()
-    raw_env_conv_id = resolve_effective_agy_conversation_id(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    raw_env_conv_id = resolve_effective_agy_conversation_id(
+        explicit_conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    )
+    retry_spec = _build_retry_spec(
+        args,
+        prompt_text=prompt_text,
+        review_target=review_target,
+        resume_session_id=resume_session_id,
+        base_prompt_for_retry=base_prompt_for_retry,
+    )
     allow_untracked_resume = bool(getattr(args, "allow_untracked_resume", False))
     if resume_session_id and allow_untracked_resume and getattr(args, "ephemeral", False):
         print(
@@ -3495,7 +3675,9 @@ def dispatch_turn(
                 "state": "starting",
                 "activity": "正在连接官方 Codex App-Server…",
                 "session_id": resume_session_id or "",
-                "root_session_id": str(meta_obj.get("root_session_id") or resume_session_id or ""),
+                "root_session_id": str(inherit_root_session_id or meta_obj.get("root_session_id") or resume_session_id or ""),
+                "retried_from_dispatch_id": retried_from_dispatch_id or "",
+                "initiated_by": initiated_by or "agent",
                 "agy_conversation_id": agy_conv_id,
                 "title": resolved_title,
                 "workdir": str(h_wdir or workdir),
@@ -3652,18 +3834,99 @@ def dispatch_turn(
             dirty_partial_pending = False
             write_active_turn(active_payload)
 
+        def _extra_retry_fields() -> dict[str, Any]:
+            extra: dict[str, Any] = {}
+            if retried_from_dispatch_id:
+                extra["retried_from_dispatch_id"] = retried_from_dispatch_id
+            if initiated_by and initiated_by != "agent":
+                extra["initiated_by"] = initiated_by
+            if retry_spec:
+                extra["retry_spec"] = retry_spec
+            return extra
+
+        def _record_preturn_failure(
+            err_msg: str,
+            status_override: str = "error",
+            snap_obj: dict[str, Any] | None = None,
+            model_name: str = "",
+            eff_name: str = "",
+        ) -> tuple[str, str, bool]:
+            fail_sid = resume_session_id or f"failed-{int(time.time() * 1000)}"
+            fail_root = str(inherit_root_session_id or prev_meta.get("root_session_id") or fail_sid)
+            verified_wd = (
+                str(workdir)
+                if (not resume_session_id or explicit_cd)
+                else (str(hist_workdir) if hist_workdir else str(workdir))
+            )
+            saved = False
+            if not args.ephemeral:
+                rec_obj: dict[str, Any] = {
+                    "dispatch_id": dispatch_id,
+                    "mode": mode_label,
+                    "phase": phase,
+                    "status": status_override,
+                    "turn_started": False,
+                    "session_id": fail_sid,
+                    "root_session_id": fail_root,
+                    "parent_session_id": None,
+                    "agy_conversation_id": agy_conv_id,
+                    "title": title,
+                    "title_explicit": bool(explicit_title),
+                    "workdir": verified_wd,
+                    "workdir_verified": bool(verified_wd),
+                    "caller_model": caller_model,
+                    "caller_effort": caller_effort,
+                    "model": model_name or prelim_model,
+                    "effort": eff_name,
+                    "sandbox": sandbox,
+                    "account_fp": str((snap_obj or {}).get("account_fp") or cached_q.get("account_fp") or ""),
+                    "account_label": str((snap_obj or {}).get("account_label") or cached_q.get("account_label") or ""),
+                    "account_workspace": str((snap_obj or {}).get("account_workspace") or ""),
+                    "plan_type": str((snap_obj or {}).get("plan_type") or cached_q.get("plan_type") or ""),
+                    "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                    "context_files": context_metas,
+                    "elapsed_sec": round(time.monotonic() - t0, 1),
+                    "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
+                    "response": "",
+                    "error": redact(err_msg),
+                }
+                rec_obj.update(_extra_retry_fields())
+                saved = append_history_record(rec_obj)
+            print(f"[model-council] mode={mode_label} status={status_override} elapsed={time.monotonic() - t0:.1f}s")
+            print(f"session_id: {fail_sid}")
+            print(f"root_session_id: {fail_root}")
+            print(f"dispatch_id: {dispatch_id}")
+            if not args.ephemeral:
+                print(f"history_saved: {str(saved).lower()}")
+                if saved:
+                    print(f"retry_hint: {format_retry_hint(dispatch_id)}")
+            print(f"error: {redact(err_msg)}")
+            return fail_sid, fail_root, saved
+
         try:
             sampled_at = time.time()
             sampled_auth_sig = compute_codex_auth_sig()
-            with AppServerClient(
-                codex_bin,
-                with_mcp=args.with_mcp,
-                with_docs_mcp=args.with_docs_mcp,
-                keep_notify=args.keep_notify,
-            ) as client:
-                r_acc = client.call("account/read", {})
-                r_rl = client.call("account/rateLimits/read", {})
-                catalog = fetch_full_model_catalog(client)
+            try:
+                client_cm = AppServerClient(
+                    codex_bin,
+                    with_mcp=args.with_mcp,
+                    with_docs_mcp=args.with_docs_mcp,
+                    keep_notify=args.keep_notify,
+                )
+            except (TimeoutError, RuntimeError, OSError) as init_exc:
+                st_init = "timeout" if isinstance(init_exc, TimeoutError) else "error"
+                _record_preturn_failure(f"app-server start failed: {init_exc}", status_override=st_init)
+                return EXIT_ERROR
+
+            with client_cm as client:
+                try:
+                    r_acc = client.call("account/read", {})
+                    r_rl = client.call("account/rateLimits/read", {})
+                    catalog = fetch_full_model_catalog(client)
+                except (TimeoutError, RuntimeError, OSError) as probe_exc:
+                    st_probe = "timeout" if isinstance(probe_exc, TimeoutError) else "error"
+                    _record_preturn_failure(f"pre-flight RPC failed: {probe_exc}", status_override=st_probe)
+                    return EXIT_ERROR
                 post_init_auth_sig = compute_codex_auth_sig()
                 auth_stable_at_init = sampled_auth_sig == post_init_auth_sig
 
@@ -3675,6 +3938,7 @@ def dispatch_turn(
                     has_images=has_images,
                     catalog_items=catalog,
                     settings=turn_settings,
+                    allow_model_fallback=allow_model_fallback,
                 )
                 # Native review/start does not accept `effort` param; do not claim an unverified effort
                 effective_effort = "" if review_target is not None else resolved_effort
@@ -3705,56 +3969,77 @@ def dispatch_turn(
                 active_payload["plan_type"] = pre_snap.get("plan_type", "")
 
                 if pre_snap["exhausted"]:
-                    if not args.ephemeral:
-                        blocked_sid = resume_session_id or f"blocked-{int(time.time() * 1000)}"
-                        root_sid = str(prev_meta.get("root_session_id") or blocked_sid)
+                    blocked_sid = resume_session_id or f"blocked-{int(time.time() * 1000)}"
+                    root_sid = str(inherit_root_session_id or prev_meta.get("root_session_id") or blocked_sid)
+                    q_hist_saved = False
+                    if not args.ephemeral and not skip_preflight_quota_history:
                         verified_wd = (
                             str(workdir)
                             if (not resume_session_id or explicit_cd)
                             else (str(hist_workdir) if hist_workdir else "")
                         )
-                        append_history_record(
-                            {
-                                "dispatch_id": dispatch_id,
-                                "mode": mode_label,
-                                "phase": phase,
-                                "status": "quota_exhausted",
-                                "session_id": blocked_sid,
-                                "root_session_id": root_sid,
-                                "parent_session_id": None,
-                                "agy_conversation_id": agy_conv_id,
-                                "title": title,
-                                "title_explicit": bool(explicit_title),
-                                "workdir": verified_wd,
-                                "workdir_verified": bool(verified_wd),
-                                "caller_model": caller_model,
-                                "caller_effort": caller_effort,
-                                "model": model,
-                                "effort": effective_effort,
-                                "sandbox": sandbox,
-                                "account_fp": pre_snap["account_fp"],
-                                "account_label": pre_snap.get("account_label", ""),
-                                "account_workspace": pre_snap.get("account_workspace", ""),
-                                "plan_type": pre_snap["plan_type"],
-                                "elapsed_sec": round(time.monotonic() - t0, 1),
-                                "prompt": prompt_text or f"[review:{review_target}]",
-                                "response": "",
-                                "error": ", ".join(pre_snap["exhausted_reasons"]),
-                            }
-                        )
+                        q_rec: dict[str, Any] = {
+                            "dispatch_id": dispatch_id,
+                            "mode": mode_label,
+                            "phase": phase,
+                            "status": "quota_exhausted",
+                            "turn_started": False,
+                            "session_id": blocked_sid,
+                            "root_session_id": root_sid,
+                            "parent_session_id": None,
+                            "agy_conversation_id": agy_conv_id,
+                            "title": title,
+                            "title_explicit": bool(explicit_title),
+                            "workdir": verified_wd,
+                            "workdir_verified": bool(verified_wd),
+                            "caller_model": caller_model,
+                            "caller_effort": caller_effort,
+                            "model": model,
+                            "effort": effective_effort,
+                            "sandbox": sandbox,
+                            "account_fp": pre_snap["account_fp"],
+                            "account_label": pre_snap.get("account_label", ""),
+                            "account_workspace": pre_snap.get("account_workspace", ""),
+                            "plan_type": pre_snap["plan_type"],
+                            "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                            "context_files": context_metas,
+                            "elapsed_sec": round(time.monotonic() - t0, 1),
+                            "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
+                            "response": "",
+                            "error": ", ".join(pre_snap["exhausted_reasons"]),
+                        }
+                        q_rec.update(_extra_retry_fields())
+                        q_hist_saved = append_history_record(q_rec)
                     print_quota_exhausted_banner(
-                        pre_snap, session_id=resume_session_id or "none", model=model
+                        pre_snap,
+                        session_id=resume_session_id or "none",
+                        model=model,
+                        dispatch_id=dispatch_id,
+                        root_session_id=root_sid,
+                        history_saved=q_hist_saved if not args.ephemeral else None,
                     )
                     return EXIT_QUOTA_EXHAUSTED
 
                 forked_from_parent = False
                 tid = ""
+                need_fresh_thread_start = not bool(resume_session_id)
 
                 if resume_session_id:
-                    r_meta = client.call(
-                        "thread/read",
-                        {"threadId": resume_session_id, "includeTurns": False},
-                    )
+                    try:
+                        r_meta = client.call(
+                            "thread/read",
+                            {"threadId": resume_session_id, "includeTurns": False},
+                        )
+                    except (TimeoutError, RuntimeError, OSError) as meta_exc:
+                        st_meta = "timeout" if isinstance(meta_exc, TimeoutError) else "error"
+                        _record_preturn_failure(
+                            f"thread/read failed: {meta_exc}",
+                            status_override=st_meta,
+                            snap_obj=pre_snap,
+                            model_name=model,
+                            eff_name=effective_effort,
+                        )
+                        return EXIT_ERROR
                     parent_cwd = (((r_meta.get("result") or {}).get("thread")) or {}).get("cwd")
                     thread_workdir = (
                         Path(parent_cwd).resolve()
@@ -3812,20 +4097,38 @@ def dispatch_turn(
                         forked_from_parent = True
                         tid = str(r_fork["result"]["thread"]["id"])
                     else:
-                        r_res = client.call(
-                            "thread/resume",
-                            {
-                                "threadId": resume_session_id,
-                                "model": model,
-                                "modelProvider": "openai",
-                                "cwd": str(workdir),
-                                "approvalPolicy": "never",
-                                "sandbox": sandbox,
-                            },
-                        )
+                        try:
+                            r_res = client.call(
+                                "thread/resume",
+                                {
+                                    "threadId": resume_session_id,
+                                    "model": model,
+                                    "modelProvider": "openai",
+                                    "cwd": str(workdir),
+                                    "approvalPolicy": "never",
+                                    "sandbox": sandbox,
+                                },
+                            )
+                        except (TimeoutError, RuntimeError, OSError) as res_exc:
+                            st_res = "timeout" if isinstance(res_exc, TimeoutError) else "error"
+                            _record_preturn_failure(
+                                f"thread/resume failed: {res_exc}",
+                                status_override=st_res,
+                                snap_obj=pre_snap,
+                                model_name=model,
+                                eff_name=effective_effort,
+                            )
+                            return EXIT_ERROR
                         if "error" in r_res:
                             err_msg = json.dumps(r_res["error"], ensure_ascii=False)
-                            if "active writer" in err_msg or "provider" in err_msg.lower():
+                            if retry_fallback_fresh_thread and _is_missing_thread_rpc_err(r_res["error"]):
+                                print(
+                                    f"[model-council] thread {resume_session_id} rollout not found on retry; "
+                                    "starting a fresh thread under the same topic.",
+                                    file=sys.stderr,
+                                )
+                                need_fresh_thread_start = True
+                            elif "active writer" in err_msg or "provider" in err_msg.lower():
                                 if (
                                     "active writer" in err_msg
                                     and sandbox != "read-only"
@@ -3852,9 +4155,16 @@ def dispatch_turn(
                                     },
                                 )
                                 if "error" in r_fork:
+                                    fork_err = json.dumps(r_fork["error"], ensure_ascii=False)
                                     print(
-                                        f"[model-council] thread/fork failed: {redact(json.dumps(r_fork['error'], ensure_ascii=False))}",
+                                        f"[model-council] thread/fork failed: {redact(fork_err)}",
                                         file=sys.stderr,
+                                    )
+                                    _record_preturn_failure(
+                                        f"thread/fork failed: {fork_err}",
+                                        snap_obj=pre_snap,
+                                        model_name=model,
+                                        eff_name=effective_effort,
                                     )
                                     return EXIT_ERROR
                                 tid = str(r_fork["result"]["thread"]["id"])
@@ -3864,24 +4174,42 @@ def dispatch_turn(
                                     f"[model-council] thread/resume failed: {redact(err_msg)}",
                                     file=sys.stderr,
                                 )
+                                _record_preturn_failure(
+                                    f"thread/resume failed: {err_msg}",
+                                    snap_obj=pre_snap,
+                                    model_name=model,
+                                    eff_name=effective_effort,
+                                )
                                 return EXIT_ERROR
                         else:
                             tid = resume_session_id
                             if explicit_title:
                                 client.call("thread/name/set", {"threadId": tid, "name": redact(title)})
-                else:
-                    r_start = client.call(
-                        "thread/start",
-                        {
-                            "model": model,
-                            "modelProvider": "openai",
-                            "cwd": str(workdir),
-                            "approvalPolicy": "never",
-                            "sandbox": sandbox,
-                            "ephemeral": bool(args.ephemeral),
-                            "threadSource": "user",
-                        },
-                    )
+
+                if need_fresh_thread_start:
+                    try:
+                        r_start = client.call(
+                            "thread/start",
+                            {
+                                "model": model,
+                                "modelProvider": "openai",
+                                "cwd": str(workdir),
+                                "approvalPolicy": "never",
+                                "sandbox": sandbox,
+                                "ephemeral": bool(args.ephemeral),
+                                "threadSource": "user",
+                            },
+                        )
+                    except (TimeoutError, RuntimeError, OSError) as start_thr_exc:
+                        st_thr = "timeout" if isinstance(start_thr_exc, TimeoutError) else "error"
+                        _record_preturn_failure(
+                            f"thread/start failed: {start_thr_exc}",
+                            status_override=st_thr,
+                            snap_obj=pre_snap,
+                            model_name=model,
+                            eff_name=effective_effort,
+                        )
+                        return EXIT_ERROR
                     if "error" in r_start:
                         err_msg = json.dumps(r_start["error"], ensure_ascii=False)
                         if looks_like_rate_limit_error(err_msg):
@@ -3901,15 +4229,63 @@ def dispatch_turn(
                                 if post_snap.get("rl_ok", True) and auth_stable_at_init:
                                     save_quota_cache(post_snap, expected_auth_sig=sampled_auth_sig)
                                 if post_snap["exhausted"] or looks_like_hard_quota_exhaustion(err_msg):
-                                    print_quota_exhausted_banner(post_snap, model=model)
+                                    q_sid = f"blocked-{int(time.time() * 1000)}"
+                                    q_root = str(inherit_root_session_id or prev_meta.get("root_session_id") or q_sid)
+                                    q_saved = False
+                                    if not args.ephemeral and not skip_preflight_quota_history:
+                                        q_rec2: dict[str, Any] = {
+                                            "dispatch_id": dispatch_id,
+                                            "mode": mode_label,
+                                            "phase": phase,
+                                            "status": "quota_exhausted",
+                                            "turn_started": False,
+                                            "session_id": q_sid,
+                                            "root_session_id": q_root,
+                                            "parent_session_id": None,
+                                            "agy_conversation_id": agy_conv_id,
+                                            "title": title,
+                                            "title_explicit": bool(explicit_title),
+                                            "workdir": str(workdir),
+                                            "workdir_verified": True,
+                                            "caller_model": caller_model,
+                                            "caller_effort": caller_effort,
+                                            "model": model,
+                                            "effort": effective_effort,
+                                            "sandbox": sandbox,
+                                            "account_fp": post_snap["account_fp"],
+                                            "account_label": post_snap.get("account_label", ""),
+                                            "account_workspace": post_snap.get("account_workspace", ""),
+                                            "plan_type": post_snap["plan_type"],
+                                            "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                                            "context_files": context_metas,
+                                            "elapsed_sec": round(time.monotonic() - t0, 1),
+                                            "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
+                                            "response": "",
+                                            "error": redact(err_msg),
+                                        }
+                                        q_rec2.update(_extra_retry_fields())
+                                        q_saved = append_history_record(q_rec2)
+                                    print_quota_exhausted_banner(
+                                        post_snap,
+                                        model=model,
+                                        dispatch_id=dispatch_id,
+                                        root_session_id=q_root,
+                                        history_saved=q_saved if not args.ephemeral else None,
+                                    )
                                     return EXIT_QUOTA_EXHAUSTED
                         print(f"[model-council] thread/start failed: {redact(err_msg)}", file=sys.stderr)
+                        _record_preturn_failure(
+                            f"thread/start failed: {err_msg}",
+                            snap_obj=pre_snap,
+                            model_name=model,
+                            eff_name=effective_effort,
+                        )
                         return EXIT_ERROR
                     tid = str(r_start["result"]["thread"]["id"])
                     if not args.ephemeral:
                         client.call("thread/name/set", {"threadId": tid, "name": redact(title)})
 
-                root_sid = str(prev_meta.get("root_session_id") or resume_session_id or tid)
+                root_sid = str(inherit_root_session_id or prev_meta.get("root_session_id") or resume_session_id or tid)
                 active_payload["session_id"] = tid
                 active_payload["root_session_id"] = root_sid
                 update_progress("reasoning", "已发送请求，等待 GPT 推理响应…", force=True)
@@ -3918,6 +4294,8 @@ def dispatch_turn(
                 status = "error"
                 turn_err: str | None = None
                 outputs: list[str] = []
+                attempt1_partials: list[str] = []
+                turn_prompt_for_attempt = outbound_prompt_text
                 started_turn_id = ""
 
                 try:
@@ -3940,7 +4318,7 @@ def dispatch_turn(
                                 )
                             else:
                                 inputs = build_user_inputs(
-                                    outbound_prompt_text, getattr(args, "image", None)
+                                    turn_prompt_for_attempt, getattr(args, "image", None)
                                 )
                                 r_turn = client.call(
                                     "turn/start",
@@ -3955,7 +4333,7 @@ def dispatch_turn(
                         except (TimeoutError, RuntimeError) as start_exc:
                             start_transport_uncertain = True
                             turn_err = redact(str(start_exc))
-                            status = "error"
+                            status = "timeout" if isinstance(start_exc, TimeoutError) else "error"
                             r_turn = {}
 
                         if not start_transport_uncertain:
@@ -4011,31 +4389,56 @@ def dispatch_turn(
                         if start_transport_uncertain or client.proc.poll() is not None:
                             break
 
+                        post_snap: dict[str, Any] | None = None
                         try:
                             post_rl = client.call("account/rateLimits/read", {}, timeout_sec=10.0)
+                            post_snap = evaluate_quota_snapshot(
+                                r_acc,
+                                post_rl,
+                                target_model=model,
+                                catalog_items=catalog,
+                                direct_clean=audit["direct_clean"],
+                                checked_at=time.time(),
+                                auth_sig=sampled_auth_sig,
+                            )
+                            if post_snap.get("rl_ok", True) and auth_stable_at_init:
+                                save_quota_cache(post_snap, expected_auth_sig=sampled_auth_sig)
                         except Exception:
+                            post_snap = None
+
+                        if post_snap is None or client.proc.poll() is not None:
                             break
-                        post_snap = evaluate_quota_snapshot(
-                            r_acc,
-                            post_rl,
-                            target_model=model,
-                            catalog_items=catalog,
-                            direct_clean=audit["direct_clean"],
-                            checked_at=time.time(),
-                            auth_sig=sampled_auth_sig,
-                        )
-                        if post_snap.get("rl_ok", True) and auth_stable_at_init:
-                            save_quota_cache(post_snap, expected_auth_sig=sampled_auth_sig)
 
                         can_retry_safely = (sandbox == "read-only") or explicit_start_rejection
+                        is_rate_limit_retry = (
+                            not post_snap["exhausted"]
+                            and looks_like_rate_limit_error(turn_err)
+                        )
+                        is_net_retry = (
+                            not post_snap["exhausted"]
+                            and looks_like_transient_network_error(turn_err)
+                        )
                         if (
                             can_retry_safely
                             and attempts == 1
-                            and not post_snap["exhausted"]
                             and not looks_like_hard_quota_exhaustion(turn_err)
-                            and looks_like_rate_limit_error(turn_err)
+                            and (is_rate_limit_retry or is_net_retry)
                         ):
-                            update_progress("waiting", "触发临时速率限制，4 秒后自动重试…", force=True)
+                            if is_net_retry and outputs and not is_rate_limit_retry:
+                                attempt1_partials = list(outputs)
+                                if review_target is None:
+                                    turn_prompt_for_attempt = (
+                                        "上一轮因网络波动中断，现从上次断点自动续接。"
+                                        "请保留本线程已有上下文与核查进展，不必重复已确认无变化的只读命令，继续输出完整剩余内容。\n\n"
+                                        "若线程记录中上一轮提问未完整保留，原提问如下：\n"
+                                        f"{outbound_prompt_text}"
+                                    )
+                            retry_msg = (
+                                "触发临时速率限制，4 秒后自动重试…"
+                                if is_rate_limit_retry
+                                else "检测到网络波动，4 秒后自动从断点续接重试…"
+                            )
+                            update_progress("waiting", retry_msg, force=True)
                             cancel_retry_path = (
                                 None if args.ephemeral else cancel_request_file_for_dispatch(dispatch_id)
                             )
@@ -4044,6 +4447,9 @@ def dispatch_turn(
                                     raise KeyboardInterrupt("cooperative_cancel_requested")
                                 time.sleep(0.25)
                             continue
+
+                        if post_snap is None:
+                            break
 
                         if post_snap["exhausted"] or looks_like_hard_quota_exhaustion(turn_err):
                             if not post_snap["exhausted"]:
@@ -4056,42 +4462,54 @@ def dispatch_turn(
                                     post_snap["buckets_by_id"][b_id]["exhausted_reasons"] = [reason_txt]
                                 if auth_stable_at_init:
                                     save_quota_cache(post_snap, expected_auth_sig=sampled_auth_sig)
+                            eff_outputs = outputs or attempt1_partials
+                            q_mid_saved = False
                             if not args.ephemeral:
-                                append_history_record(
-                                    {
-                                        "dispatch_id": dispatch_id,
-                                        "mode": mode_label,
-                                        "phase": phase,
-                                        "status": "quota_exhausted",
-                                        "turn_started": bool(started_turn_id),
-                                        "session_id": tid,
-                                        "root_session_id": root_sid,
-                                        "parent_session_id": resume_session_id if forked_from_parent else None,
-                                        "agy_conversation_id": agy_conv_id,
-                                        "title": title,
-                                        "title_explicit": bool(explicit_title),
-                                        "workdir": str(workdir),
-                                        "caller_model": caller_model,
-                                        "caller_effort": caller_effort,
-                                        "model": model,
-                                        "effort": effective_effort,
-                                        "sandbox": sandbox,
-                                        "account_fp": post_snap["account_fp"],
-                                        "account_label": post_snap.get("account_label", ""),
-                                        "account_workspace": post_snap.get("account_workspace", ""),
-                                        "plan_type": post_snap["plan_type"],
-                                        "elapsed_sec": round(time.monotonic() - t0, 1),
-                                        "prompt": prompt_text or f"[review:{review_target}]",
-                                        "response": redact_streaming_partial(
-                                            "\n\n".join(
-                                                redact_streaming_partial(o.strip()) for o in outputs if o and o.strip()
-                                            )
-                                        ),
-                                        "error": turn_err or ", ".join(post_snap["exhausted_reasons"]),
-                                    }
-                                )
+                                q_mid_rec: dict[str, Any] = {
+                                    "dispatch_id": dispatch_id,
+                                    "mode": mode_label,
+                                    "phase": phase,
+                                    "status": "quota_exhausted",
+                                    "turn_started": bool(started_turn_id),
+                                    "session_id": tid,
+                                    "root_session_id": root_sid,
+                                    "parent_session_id": resume_session_id if forked_from_parent else None,
+                                    "agy_conversation_id": agy_conv_id,
+                                    "title": title,
+                                    "title_explicit": bool(explicit_title),
+                                    "workdir": str(workdir),
+                                    "caller_model": caller_model,
+                                    "caller_effort": caller_effort,
+                                    "model": model,
+                                    "effort": effective_effort,
+                                    "sandbox": sandbox,
+                                    "account_fp": post_snap["account_fp"],
+                                    "account_label": post_snap.get("account_label", ""),
+                                    "account_workspace": post_snap.get("account_workspace", ""),
+                                    "plan_type": post_snap["plan_type"],
+                                    "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                                    "context_files": context_metas,
+                                    "elapsed_sec": round(time.monotonic() - t0, 1),
+                                    "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
+                                    "response": redact_streaming_partial(
+                                        "\n\n".join(
+                                            redact_streaming_partial(o.strip()) for o in eff_outputs if o and o.strip()
+                                        )
+                                    ),
+                                    "error": turn_err or ", ".join(post_snap["exhausted_reasons"]),
+                                }
+                                q_mid_rec.update(_extra_retry_fields())
+                                q_mid_saved = append_history_record(q_mid_rec)
                             maybe_open_in_codex_desktop(tid, open_desktop=args.open_desktop, ephemeral=args.ephemeral)
-                            print_quota_exhausted_banner(post_snap, session_id=tid, model=model)
+                            print_quota_exhausted_banner(
+                                post_snap,
+                                session_id=tid,
+                                model=model,
+                                dispatch_id=dispatch_id,
+                                root_session_id=root_sid,
+                                history_saved=q_mid_saved if not args.ephemeral else None,
+                                allow_write_retry=bool(sandbox != "read-only" and started_turn_id),
+                            )
                             return EXIT_QUOTA_EXHAUSTED
                         break
                 except KeyboardInterrupt:
@@ -4100,7 +4518,7 @@ def dispatch_turn(
                         signal.signal(signal.SIGTERM, signal.SIG_IGN)
                         signal.signal(signal.SIGINT, signal.SIG_IGN)
                     latest_live_raw = resolve_latest_partial_raw()
-                    partial_sources = ([latest_live_raw] if latest_live_raw else []) or outputs
+                    partial_sources = ([latest_live_raw] if latest_live_raw else []) or outputs or attempt1_partials
                     partial_saved_text = redact_streaming_partial(
                         "\n\n".join(redact_streaming_partial(o.strip()) for o in partial_sources if o and o.strip())
                     )
@@ -4111,7 +4529,7 @@ def dispatch_turn(
                         write_active_turn(active_payload)
                     int_hist_saved = False
                     if not args.ephemeral and tid:
-                        int_record = {
+                        int_record: dict[str, Any] = {
                             "dispatch_id": dispatch_id,
                             "mode": mode_label,
                             "phase": phase,
@@ -4133,11 +4551,14 @@ def dispatch_turn(
                             "account_label": pre_snap.get("account_label", ""),
                             "account_workspace": pre_snap.get("account_workspace", ""),
                             "plan_type": pre_snap["plan_type"],
+                            "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                            "context_files": context_metas,
                             "elapsed_sec": round(time.monotonic() - t0, 1),
-                            "prompt": prompt_text or f"[review:{review_target}]",
+                            "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
                             "response": partial_saved_text,
                             "error": "interrupted_by_signal",
                         }
+                        int_record.update(_extra_retry_fields())
                         rec_snap = _write_interrupted_recovery_snapshot(dispatch_id, int_record)
                         int_hist_saved = append_history_record(int_record, lock_timeout=3.5)
                         if int_hist_saved and rec_snap is not None:
@@ -4151,6 +4572,7 @@ def dispatch_turn(
                     )
                     if tid:
                         print(f"session_id: {tid}")
+                    print(f"root_session_id: {root_sid}")
                     print(f"dispatch_id: {dispatch_id}")
                     if not args.ephemeral:
                         print(f"history_saved: {str(int_hist_saved).lower()}")
@@ -4159,6 +4581,10 @@ def dispatch_turn(
                             f'resume_hint: "{sys.executable}" "{Path(__file__).resolve()}" resume --session {tid} '
                             '"接续上一轮已中断的分析，保留已有进展并继续输出剩余内容。"'
                         )
+                        if int_hist_saved:
+                            print(
+                                f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=bool(sandbox != 'read-only' and started_turn_id))}"
+                            )
                     print(f"[model-council] interrupted (recoverable session_id={tid or 'none'})", file=sys.stderr)
                     return 130
 
@@ -4178,6 +4604,8 @@ def dispatch_turn(
 
                 elapsed = time.monotonic() - t0
                 is_clean_completion = status == "completed" and not turn_err
+                if not is_clean_completion and not outputs and attempt1_partials:
+                    outputs = attempt1_partials
                 if is_clean_completion:
                     final_text = redact("\n\n".join(o.strip() for o in outputs if o and o.strip()))
                 else:
@@ -4191,37 +4619,37 @@ def dispatch_turn(
 
                 hist_saved = False
                 if not args.ephemeral:
-                    hist_saved = append_history_record(
-                        {
-                            "dispatch_id": dispatch_id,
-                            "mode": mode_label,
-                            "phase": phase,
-                            "status": rec_status,
-                            "turn_started": bool(started_turn_id),
-                            "session_id": tid,
-                            "root_session_id": root_sid,
-                            "parent_session_id": resume_session_id if forked_from_parent else None,
-                            "agy_conversation_id": agy_conv_id,
-                            "title": title,
-                            "title_explicit": bool(explicit_title),
-                            "workdir": str(workdir),
-                            "caller_model": caller_model,
-                            "caller_effort": caller_effort,
-                            "model": model,
-                            "effort": effective_effort,
-                            "sandbox": sandbox,
-                            "account_fp": pre_snap["account_fp"],
-                            "account_label": pre_snap.get("account_label", ""),
-                            "account_workspace": pre_snap.get("account_workspace", ""),
-                            "plan_type": pre_snap["plan_type"],
-                            "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
-                            "context_files": context_metas,
-                            "elapsed_sec": round(elapsed, 1),
-                            "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
-                            "response": final_text,
-                            "error": turn_err or "",
-                        }
-                    )
+                    final_rec: dict[str, Any] = {
+                        "dispatch_id": dispatch_id,
+                        "mode": mode_label,
+                        "phase": phase,
+                        "status": rec_status,
+                        "turn_started": bool(started_turn_id),
+                        "session_id": tid,
+                        "root_session_id": root_sid,
+                        "parent_session_id": resume_session_id if forked_from_parent else None,
+                        "agy_conversation_id": agy_conv_id,
+                        "title": title,
+                        "title_explicit": bool(explicit_title),
+                        "workdir": str(workdir),
+                        "caller_model": caller_model,
+                        "caller_effort": caller_effort,
+                        "model": model,
+                        "effort": effective_effort,
+                        "sandbox": sandbox,
+                        "account_fp": pre_snap["account_fp"],
+                        "account_label": pre_snap.get("account_label", ""),
+                        "account_workspace": pre_snap.get("account_workspace", ""),
+                        "plan_type": pre_snap["plan_type"],
+                        "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                        "context_files": context_metas,
+                        "elapsed_sec": round(elapsed, 1),
+                        "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
+                        "response": final_text,
+                        "error": turn_err or "",
+                    }
+                    final_rec.update(_extra_retry_fields())
+                    hist_saved = append_history_record(final_rec)
 
                 maybe_open_in_codex_desktop(tid, open_desktop=args.open_desktop, ephemeral=args.ephemeral)
 
@@ -4230,7 +4658,10 @@ def dispatch_turn(
                     f"turn_status={status} elapsed={elapsed:.1f}s"
                 )
                 print(f"session_id: {tid}")
+                print(f"root_session_id: {root_sid}")
                 print(f"dispatch_id: {dispatch_id}")
+                if retried_from_dispatch_id:
+                    print(f"retried_from_dispatch_id: {retried_from_dispatch_id}")
                 if forked_from_parent:
                     print(f"forked_from_session: {resume_session_id}")
                 acct_disp = pre_snap.get("account_label") or f"#{pre_snap['account_fp']}"
@@ -4257,6 +4688,10 @@ def dispatch_turn(
                         f'resume_hint: "{sys.executable}" "{Path(__file__).resolve()}" resume --session {tid} '
                         '"接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"'
                     )
+                    if hist_saved:
+                        print(
+                            f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=bool(sandbox != 'read-only' and started_turn_id))}"
+                        )
                     if sandbox != "read-only":
                         print("resume_note: 写入任务续接前请先核实工作区里已经完成的修改，避免重复执行。")
                 if final_text:
@@ -4912,25 +5347,6 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             return EXIT_USAGE
         cleanup_conv_id = expected_conv or next(iter(batch_convs), "")
 
-    def _is_missing_thread_rpc_err(err_payload: Any) -> bool:
-        err_obj = err_payload if isinstance(err_payload, dict) else {}
-        err_code = err_obj.get("code")
-        err_txt = json.dumps(err_payload, ensure_ascii=False)
-        low_err = err_txt.lower()
-        return (
-            err_code != -32601
-            and "method not found" not in low_err
-            and any(
-                k in low_err
-                for k in (
-                    "thread not found",
-                    "no rollout found",
-                    "conversation not found",
-                    "does not exist",
-                )
-            )
-        )
-
     rpc_method = (
         "thread/archive"
         if action in ("archive", "hide")
@@ -5365,6 +5781,375 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return EXIT_ERROR
 
 
+def _resolve_root_for_record(records: list[dict[str, Any]], target_rec: dict[str, Any]) -> str:
+    parent_of: dict[str, str] = {}
+    explicit_root_of: dict[str, str] = {}
+    for r in records:
+        sid = str(r.get("session_id") or "").strip()
+        psid = str(r.get("parent_session_id") or "").strip()
+        rsid = str(r.get("root_session_id") or "").strip()
+        if sid and psid and sid != psid:
+            parent_of[sid] = psid
+        if sid and rsid:
+            explicit_root_of[sid] = rsid
+
+    explicit = str(target_rec.get("root_session_id") or "").strip()
+    if explicit:
+        return explicit
+    cur = str(target_rec.get("session_id") or "").strip()
+    if cur in explicit_root_of:
+        return explicit_root_of[cur]
+    seen: set[str] = set()
+    while cur in parent_of and cur not in seen:
+        seen.add(cur)
+        cur = parent_of[cur]
+        if cur in explicit_root_of:
+            return explicit_root_of[cur]
+    return cur
+
+
+def _print_history_record(rec: dict[str, Any]) -> int:
+    rec_status = str(rec.get("status") or "ok")
+    mode = str(rec.get("mode") or "discuss")
+    sid = str(rec.get("session_id") or "")
+    root_sid = str(rec.get("root_session_id") or sid)
+    did = str(rec.get("dispatch_id") or "")
+    sbx = str(rec.get("sandbox") or "read-only")
+    elapsed = float(rec.get("elapsed_sec") or 0.0)
+    print(f"[model-council] mode={mode} status={rec_status} elapsed={elapsed:.1f}s")
+    if sid:
+        print(f"session_id: {sid}")
+    if root_sid:
+        print(f"root_session_id: {root_sid}")
+    if did:
+        print(f"dispatch_id: {did}")
+    if rec.get("retried_from_dispatch_id"):
+        print(f"retried_from_dispatch_id: {rec['retried_from_dispatch_id']}")
+    if rec.get("phase"):
+        print(f"phase: {rec['phase']}")
+    acct_disp = str(rec.get("account_label") or (f"#{rec['account_fp']}" if rec.get("account_fp") else ""))
+    if acct_disp:
+        print(f"account: {acct_disp} (fp={rec.get('account_fp', '')}, plan={rec.get('plan_type', '')})")
+    if rec.get("model"):
+        eff = str(rec.get("effort") or "")
+        print(f"model: {rec['model']} (" + (f"effort={eff}, " if eff else "") + f"sandbox={sbx})")
+    print("history_saved: true")
+    if rec.get("error"):
+        print(f"error: {redact(str(rec['error']))}")
+    if rec_status != "ok" and did:
+        print(
+            f"retry_hint: {format_retry_hint(did, allow_write_retry=bool(sbx != 'read-only' and rec.get('turn_started')))}"
+        )
+    resp_text = str(rec.get("response") or "")
+    if resp_text:
+        print("--- CODEX RESPONSE ---")
+        print(resp_text)
+    if rec_status == "ok":
+        return EXIT_OK
+    if rec_status == "quota_exhausted":
+        return EXIT_QUOTA_EXHAUSTED
+    if rec_status == "interrupted":
+        return 130
+    return EXIT_ERROR
+
+
+def cmd_retry(args: argparse.Namespace) -> int:
+    target_did = (getattr(args, "dispatch_id", None) or "").strip()
+    if not target_did:
+        print("[model-council] --dispatch-id is required for retry", file=sys.stderr)
+        return EXIT_USAGE
+
+    raw_conv_arg = (getattr(args, "conversation", None) or "").strip()
+    if raw_conv_arg and not is_valid_agy_conversation_id(raw_conv_arg):
+        print(f"[model-council] invalid --conversation identifier: {raw_conv_arg}", file=sys.stderr)
+        return EXIT_USAGE
+    expected_conv = resolve_effective_agy_conversation_id(
+        raw_conv_arg or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    )
+
+    _maybe_migrate_legacy_data_once()
+    with history_file_lock(timeout_sec=min(15.0, max(1.0, float(getattr(args, "lock_timeout", 30.0) or 30.0)))):
+        _, records = _read_history_records_locked()
+
+    target_idx = -1
+    target_rec: dict[str, Any] | None = None
+    for idx, rec in enumerate(records):
+        if str(rec.get("dispatch_id") or "").strip() == target_did:
+            target_idx = idx
+            target_rec = rec
+            break
+
+    if target_rec is None:
+        print(f"[model-council] dispatch_id not found in history: {target_did}", file=sys.stderr)
+        return EXIT_USAGE
+
+    orig_mode = str(target_rec.get("mode") or "discuss")
+    orig_status = str(target_rec.get("status") or "ok")
+    if orig_mode in ("conclude", "lifecycle") or orig_status == "ok":
+        print(
+            f"[model-council] cannot retry dispatch_id={target_did} (mode={orig_mode}, status={orig_status}).",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
+    rec_conv = str(target_rec.get("agy_conversation_id") or "").strip()
+    if expected_conv and rec_conv != expected_conv:
+        print(
+            f"[model-council] refused retry: dispatch_id={target_did} does not belong to conversation {expected_conv}.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
+    target_root = _resolve_root_for_record(records, target_rec)
+    orig_sid = str(target_rec.get("session_id") or "").strip()
+
+    # Check if already superseded by a later completed turn in the same (root, conversation) group
+    if not getattr(args, "force", False):
+        for later in records[target_idx + 1 :]:
+            l_mode = str(later.get("mode") or "")
+            if l_mode in ("conclude", "lifecycle"):
+                continue
+            if str(later.get("status") or "") != "ok":
+                continue
+            l_conv = str(later.get("agy_conversation_id") or "").strip()
+            if rec_conv and l_conv and l_conv != rec_conv:
+                continue
+            if _resolve_root_for_record(records, later) == target_root:
+                print(
+                    f"[model-council] dispatch_id={target_did} was already superseded by completed turn "
+                    f"{later.get('dispatch_id')}; pass --force to override.",
+                    file=sys.stderr,
+                )
+                return EXIT_USAGE
+
+    has_prior_ok_on_sid = bool(
+        orig_sid
+        and any(
+            str(r.get("session_id") or "").strip() == orig_sid
+            and str(r.get("mode") or "") not in ("conclude", "lifecycle")
+            and str(r.get("status") or "") == "ok"
+            for r in records[:target_idx]
+        )
+    )
+
+    rec_sandbox = str(target_rec.get("sandbox") or "read-only")
+    was_started = bool(target_rec.get("turn_started"))
+    if rec_sandbox != "read-only" and was_started and not getattr(args, "allow_write_retry", False):
+        print(
+            f"[model-council] status=write_retry_confirm_required: dispatch_id={target_did} had write access "
+            "and already started before interruption. Inspect workspace state first, then pass --allow-write-retry.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+
+    spec = target_rec.get("retry_spec") if isinstance(target_rec.get("retry_spec"), dict) else {}
+    orig_resume_sid = str(spec.get("resume_session_id") or "").strip()
+    if UUID_LIKE_RE.match(orig_sid):
+        target_resume_sid: str | None = orig_sid
+    elif UUID_LIKE_RE.match(orig_resume_sid):
+        target_resume_sid = orig_resume_sid
+    else:
+        target_resume_sid = None
+
+    review_target = spec.get("review_target") if isinstance(spec.get("review_target"), dict) else None
+    raw_stored_prompt = str(target_rec.get("prompt") or "").strip()
+    if review_target is None and orig_mode == "review" and raw_stored_prompt.startswith("[review:{") and raw_stored_prompt.endswith("}]"):
+        with contextlib.suppress(Exception):
+            parsed_rt = json.loads(raw_stored_prompt[len("[review:") : -1])
+            if isinstance(parsed_rt, dict):
+                review_target = parsed_rt
+
+    base_prompt = str(spec.get("base_prompt") or raw_stored_prompt).strip()
+    if review_target is not None and base_prompt.startswith("[review:"):
+        base_prompt = ""
+
+    reason_map = {
+        "quota_exhausted": "账号额度耗尽",
+        "timeout": "执行超时",
+        "interrupted": "手动中止或信号中断",
+    }
+    reason_cn = reason_map.get(orig_status, "网络或服务异常")
+
+    eff_review_target: dict[str, Any] | None = None
+    if review_target is not None:
+        if was_started and target_resume_sid:
+            eff_prompt = (
+                f"上一轮独立代码终审因{reason_cn}中断，现从上次断点继续。"
+                "请接续本线程已有核查进展，保留已有结果，不必重复执行已确认无变化的只读命令，直接补全并输出完整审查结论。"
+            )
+        else:
+            eff_review_target = review_target
+            eff_prompt = ""
+    elif not was_started:
+        eff_prompt = base_prompt
+    elif rec_sandbox != "read-only":
+        eff_prompt = (
+            f"上一轮可写工作区任务因{reason_cn}中断，现从上次断点继续。"
+            "动手前请务必先核实工作区当前状态（如 `git status --short`、`git diff` 及目标文件现状），"
+            "确认中断前已完成的部分，切勿重复执行或覆盖已完成的正确修改，仅继续完成剩余未竟工作。\n\n"
+            f"原任务要求如下：\n{base_prompt}"
+        )
+    else:
+        eff_prompt = (
+            f"上一轮因{reason_cn}中断，现从上次断点继续。"
+            "请接续本线程已有上下文与核查进展，保留已有结果，不必重复执行已确认无变化的只读命令，直接补全并输出完整最终结论。\n\n"
+            f"若线程记录中上一轮提问未被完整保留，原提问如下：\n{base_prompt}"
+        )
+
+    if eff_review_target is None and not eff_prompt:
+        print(f"[model-council] cannot retry dispatch_id={target_did}: original prompt is empty.", file=sys.stderr)
+        return EXIT_USAGE
+
+    ctx_paths_kept: list[str] = []
+    for cp in spec.get("context_file_paths") or []:
+        if cp and Path(str(cp)).is_file():
+            ctx_paths_kept.append(str(cp))
+        elif cp:
+            print(f"[model-council] warning: skipping missing context file on retry: {Path(str(cp)).name}", file=sys.stderr)
+
+    img_paths_kept: list[str] = []
+    for ip in spec.get("image_paths") or []:
+        if ip and Path(str(ip)).is_file():
+            img_paths_kept.append(str(ip))
+        elif ip:
+            print(f"[model-council] warning: skipping missing image attachment on retry: {Path(str(ip)).name}", file=sys.stderr)
+
+    rec_workdir = str(target_rec.get("workdir") or "").strip()
+    if rec_workdir and not Path(rec_workdir).is_dir():
+        print(f"[model-council] original workdir no longer exists: {rec_workdir}", file=sys.stderr)
+        return EXIT_USAGE
+
+    eff_conv = expected_conv or rec_conv
+    detected_caller, detected_caller_eff = detect_caller_gemini_model(eff_conv)
+    caller_model = detected_caller or str(target_rec.get("caller_model") or "")
+    caller_effort = detected_caller_eff if detected_caller else str(target_rec.get("caller_effort") or "")
+
+    eff_mode = "resume" if target_resume_sid else (orig_mode if orig_mode in ("discuss", "plan-audit", "run", "review") else "discuss")
+    dispatch_args = argparse.Namespace(
+        cd=rec_workdir or None,
+        model=getattr(args, "model", None) or spec.get("requested_model") or None,
+        effort=getattr(args, "effort", None) or spec.get("requested_effort") or None,
+        caller_model=caller_model or None,
+        caller_effort=caller_effort or None,
+        title=str(target_rec.get("title") or "") or None,
+        phase=str(target_rec.get("phase") or "") or None,
+        context_file=ctx_paths_kept or None,
+        image=img_paths_kept or None,
+        timeout=getattr(args, "timeout", None),
+        idle_timeout=float(getattr(args, "idle_timeout", 600.0) or 600.0),
+        lock_timeout=float(getattr(args, "lock_timeout", 30.0) or 30.0),
+        with_docs_mcp=bool(spec.get("with_docs_mcp", False)),
+        with_mcp=bool(spec.get("with_mcp", False)),
+        keep_notify=bool(spec.get("keep_notify", False)),
+        open_desktop=bool(getattr(args, "open_desktop", False)),
+        ephemeral=False,
+        allow_write_fork=False,
+        allow_untracked_resume=False,
+    )
+
+    return dispatch_turn(
+        args=dispatch_args,
+        mode_label=eff_mode,
+        prompt_text=eff_prompt,
+        sandbox=rec_sandbox,
+        resume_session_id=target_resume_sid,
+        review_target=eff_review_target,
+        retried_from_dispatch_id=target_did,
+        initiated_by=str(getattr(args, "initiated_by", None) or "cli_retry"),
+        inherit_root_session_id=target_root or None,
+        base_prompt_for_retry=base_prompt,
+        skip_preflight_quota_history=bool(getattr(args, "no_record_preflight_quota", False)),
+        allow_model_fallback=True,
+        retry_fallback_fresh_thread=not has_prior_ok_on_sid,
+        explicit_conversation_id=eff_conv or None,
+    )
+
+
+def _find_history_record_by_dispatch_id(dispatch_id: str, expected_conv: str = "") -> dict[str, Any] | None:
+    if not dispatch_id:
+        return None
+    _maybe_migrate_legacy_data_once()
+    with history_file_lock(timeout_sec=10.0):
+        _, records = _read_history_records_locked()
+    for rec in reversed(records):
+        if str(rec.get("dispatch_id") or "").strip() == dispatch_id:
+            rec_conv = str(rec.get("agy_conversation_id") or "").strip()
+            if expected_conv and rec_conv != expected_conv:
+                return None
+            return rec
+    return None
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    raw_conv = (getattr(args, "conversation", None) or "").strip()
+    if raw_conv and not is_valid_agy_conversation_id(raw_conv):
+        print(f"[model-council] invalid --conversation identifier: {raw_conv}", file=sys.stderr)
+        return EXIT_USAGE
+    conv_id = resolve_effective_agy_conversation_id(raw_conv or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    target_did = (getattr(args, "dispatch_id", None) or "").strip()
+    wait_timeout = float(getattr(args, "timeout", 960.0) or 960.0)
+
+    t0 = time.monotonic()
+    last_hb = t0
+    tracked_did = target_did
+    deadline = t0 + max(1.0, wait_timeout)
+
+    while time.monotonic() < deadline:
+        live = read_live_active_turn(agy_conv_id=conv_id or None)
+        live_did = str((live or {}).get("dispatch_id") or "").strip()
+        if live and (not target_did or live_did == target_did):
+            if live_did:
+                tracked_did = live_did
+            now_m = time.monotonic()
+            if now_m - last_hb >= 15.0:
+                last_hb = now_m
+                print(
+                    f"[model-council] [wait +{int(now_m - t0)}s] dispatch_id={tracked_did or 'active'} "
+                    f"state={live.get('state', 'working')} · {live.get('activity', 'GPT 正在处理任务…')}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(0.4)
+            continue
+
+        if tracked_did:
+            # Give a short grace window for history.jsonl append right after active-turn.json clears
+            for _ in range(8):
+                found = _find_history_record_by_dispatch_id(tracked_did, expected_conv=conv_id)
+                if found is not None:
+                    return _print_history_record(found)
+                time.sleep(0.25)
+            print(
+                f"[model-council] mode=wait status=not_found dispatch_id={tracked_did} "
+                "(active turn exited without saving history, e.g. pre-flight quota still full)",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+
+        print("[model-council] mode=wait status=idle")
+        return EXIT_OK
+
+    print(f"[model-council] mode=wait status=timeout elapsed={time.monotonic() - t0:.1f}s", file=sys.stderr)
+    return EXIT_ERROR
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    target_did = (getattr(args, "dispatch_id", None) or "").strip()
+    if not target_did:
+        print("[model-council] --dispatch-id is required for show", file=sys.stderr)
+        return EXIT_USAGE
+    raw_conv = (getattr(args, "conversation", None) or "").strip()
+    if raw_conv and not is_valid_agy_conversation_id(raw_conv):
+        print(f"[model-council] invalid --conversation identifier: {raw_conv}", file=sys.stderr)
+        return EXIT_USAGE
+    conv_id = resolve_effective_agy_conversation_id(raw_conv or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    found = _find_history_record_by_dispatch_id(target_did, expected_conv=conv_id)
+    if found is None:
+        print(f"[model-council] dispatch_id not found in history: {target_did}", file=sys.stderr)
+        return EXIT_USAGE
+    return _print_history_record(found)
+
+
 def add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-C", "--cd", help="Target project working directory")
     p.add_argument(
@@ -5413,7 +6198,7 @@ def add_common_flags(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="ModelCouncil (模型议会) official-direct Codex peer orchestrator for Antigravity (v4.5.0)"
+        description="ModelCouncil (模型议会) official-direct Codex peer orchestrator for Antigravity (v4.6.0)"
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -5552,6 +6337,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_cln.add_argument("--lock-timeout", type=float, default=5.0, help="Max wait for lock")
     p_cln.add_argument("--json", action="store_true", dest="json_output", help="Emit structured JSON summary")
     p_cln.set_defaults(func=cmd_cleanup)
+
+    p_ret = sub.add_parser(
+        "retry",
+        help="Retry or continue a failed, timed-out, interrupted, or quota-blocked turn from its breakpoint",
+    )
+    p_ret.add_argument("--dispatch-id", required=True, help="dispatch_id of the failed/interrupted turn to retry")
+    p_ret.add_argument("--conversation", help="Expected Antigravity conversation ID for ownership verification")
+    p_ret.add_argument(
+        "--initiated-by",
+        default="cli_retry",
+        choices=["agent", "cli_retry", "board_retry"],
+        help="Origin of this retry invocation",
+    )
+    p_ret.add_argument("-m", "--model", default=None, help="Optional explicit model override for retry")
+    p_ret.add_argument(
+        "-e",
+        "--effort",
+        default=None,
+        choices=["low", "medium", "high", "xhigh", "max", "ultra"],
+        help="Optional explicit reasoning effort override for retry",
+    )
+    p_ret.add_argument("--timeout", type=float, default=None, help="Max turn duration override in seconds")
+    p_ret.add_argument("--idle-timeout", type=float, default=600.0, help="Stream idle timeout in seconds")
+    p_ret.add_argument("--lock-timeout", type=float, default=30.0, help="Max wait for serial dispatch lock")
+    p_ret.add_argument(
+        "--allow-write-retry",
+        action="store_true",
+        help="Confirm breakpoint continuation for a write-mode turn that had already started",
+    )
+    p_ret.add_argument(
+        "--no-record-preflight-quota",
+        action="store_true",
+        help="Do not append a duplicate history row if pre-flight quota is still exhausted",
+    )
+    p_ret.add_argument("--force", action="store_true", help="Allow retrying even if a later turn succeeded")
+    p_ret.add_argument("--open-desktop", action="store_true", help="Also wake Codex Desktop")
+    p_ret.set_defaults(func=cmd_retry)
+
+    p_wait = sub.add_parser(
+        "wait",
+        help="Wait for an in-flight turn in the current conversation (e.g. triggered from the board) and print its result",
+    )
+    p_wait.add_argument("--dispatch-id", help="Optional specific active dispatch_id to wait for")
+    p_wait.add_argument("--conversation", help="Optional Antigravity conversation ID")
+    p_wait.add_argument("--timeout", type=float, default=960.0, help="Max wait time in seconds")
+    p_wait.set_defaults(func=cmd_wait)
+
+    p_show = sub.add_parser(
+        "show",
+        help="Read and print a stored turn from history by dispatch_id (0 tokens)",
+    )
+    p_show.add_argument("--dispatch-id", required=True, help="dispatch_id to read from local history")
+    p_show.add_argument("--conversation", help="Optional Antigravity conversation ID for ownership verification")
+    p_show.set_defaults(func=cmd_show)
 
     return parser
 

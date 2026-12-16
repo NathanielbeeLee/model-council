@@ -2,6 +2,19 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.6.0] - 2026-12-16
+
+### Added
+- **One-click board retry & automatic left-conversation continuation (`council_board/main.mjs`, `app.js`, `styles.css`, `council_dispatch.py`)**: failed, timed-out, interrupted, and quota-exhausted latest turns in `模型议会` now show an inline **「立即重试」** button (with explicit confirmation for started write-mode turns). Clicking Retry immediately runs `council_dispatch.py retry --dispatch-id <DID>` from the exact breakpoint (same Codex thread or same board topic `root_session_id`, zero duplicate pre-flight quota rows if still exhausted), streams live progress in the panel, and upon success automatically sends a high-priority `[ModelCouncil 面板重试已完成]` handoff notification via Antigravity `agentapi send-message` to cancel any pending 3-minute timer and automatically wake and continue the left main conversation.
+- **Breakpoint continuation CLI commands (`retry`, `wait`, `show`) & pre-turn failure persistence**: added `council_dispatch.py retry` (with cross-account model fallback, missing-thread recovery fallback, and write-mode confirmation guard), `wait` (bridges the race when a 3-minute timer fires while a board-triggered retry is already streaming), and `show` (reads full >24 KB retried responses with 0 GPT tokens); pre-turn RPC/network/thread-start errors now persist cleanly to `history.jsonl` with `retry_hint` instead of disappearing from the board.
+
+### Changed
+- **Seamless recovery without dropping the overarching task (`rules/AGENTS.md`, `skills/model-council/SKILL.md`, `council_dispatch.py`)**:
+  - `dispatch_turn` now performs 1 safe automatic breakpoint retry on transient remote network/5xx drops for read-only turns (preserving partial output if retry fails).
+  - Fixed `quota --refresh --prev-account` so same-account quota resets or credit top-ups during the 3-minute wait return `can_continue_gpt: true` (`exit=0`) instead of falsely staying blocked as `unchanged_account`, and enhanced `quota` lock-busy output with `active_dispatch_id` / `wait_hint`.
+  - Updated `rules/AGENTS.md` and `SKILL.md` so 3-minute timers carry explicit breakpoint checkpoints (`dispatch_id`, `session_id`, `phase`, remaining workflow steps) and main conversations always resume from the breakpoint upon automatic retry, 3-minute wakeup, or right-panel retry completion without stopping mid-task.
+  - Replaced raw `Command failed: python3.12 /Users/...` errors in the quota drawer and sidecar actions with clean path-redacted friendly Chinese error messages (`formatFriendlyCliError`).
+
 ## [4.5.0] - 2026-12-12
 
 ### Added

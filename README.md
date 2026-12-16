@@ -7,7 +7,7 @@
 **为 Google Antigravity 打造的异构双模型对等思辨、共识共创与交叉终审插件**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.5.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.6.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#安装指南)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -58,7 +58,7 @@
 ### 3. 基于官方 `codex app-server` 原生连接与多桶额度感知
 - 直接通过本机官方 Codex CLI 启动 `codex app-server` 标准 JSON-RPC 进程通信，无需部署任何第三方反向代理网关，也不会修改你的 `~/.codex/auth.json`；
 - **顶栏实时账号与零点击切号感知**：顶栏展示当前官方账号邮箱、直连配置校验状态与 5 小时 / 7 天窗口额度；本地切换 Codex 账号（`~/.codex/auth.json` 变更）且面板可见时，自动无感刷新至新账号额度，杜绝长任务回写旧账号缓存；
-- **满额 3 分钟切号 / 无缝回退（`exit=10`）**：当目标模型额度耗尽时，自动提示账号与重置时间并开启 3 分钟非阻塞切号等待窗口；超时或无号可切时自动由 **Gemini Carbon / Neon** 无缝接管完成任务。
+- **断点续接、满额 3 分钟切号与右侧一键重试自动续接主会话（`exit=1` / `exit=10`）**：网络波动/超时自动从断点续接不重头开始；额度耗尽时开启 3 分钟非阻塞切号等待窗口（携带精确断点检查点），也可在切换账号后直接点击右侧「模型议会」异常轮次上的 **「立即重试」**（无需等待 3 分钟），重试完成后自动唤醒左侧主会话无缝继续推进全部剩余任务（若仍满额不提前打断等待；超时或无号可切时由主模型从断点无缝接管完成）。
 
 ### 4. 会话生命周期自动同步 + 闲置零业务唤醒 + 防卡死自愈看门狗
 - **归档与删除自动同步 + 单连接批量归档**：在 Antigravity 归档或取消归档会话时自动单连接批量双向同步，面板支持一键「归档其余已结项议题」；删除会话经连续 3 次本地核实后自动从面板隐藏并在 Codex 端执行安全归档（不覆盖用户手动归档，不物理误删历史文件）。

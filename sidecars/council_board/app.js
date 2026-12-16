@@ -16,6 +16,7 @@
     image: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
     chevDown: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>',
     chevUp: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>',
+    retry: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
   };
 
   function parseSafeHttpUrl(rawTarget) {
@@ -1264,7 +1265,7 @@
       : 'smooth';
   }
 
-  const UI_VERSION = '4.5.0';
+  const UI_VERSION = '4.6.0';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -1324,6 +1325,9 @@
       auto_sync_lifecycle: true,
     },
     activeTurn: null,
+    retryStatus: null,
+    retrySubmittingDispatchId: '',
+    seenRetryOutcomeId: '',
     searchOpen: false,
     quotaDrawerOpen: false,
     dismissedQuotaAlertKey: '',
@@ -1334,6 +1338,7 @@
     techInfoOpen: false,
     menuOpen: false,
     pendingConfirm: null,
+    pendingRetryConfirm: null,
     opToastText: '',
     opToastKind: 'ok',
     refreshError: '',
@@ -1749,7 +1754,7 @@
     els.q7Title.textContent = fmtWindowTitle(q.secondary_window_mins, '7d 周额度');
 
     if (state.refreshError) {
-      els.resetLabel.textContent = `提示: ${state.refreshError.slice(0, 60)}`;
+      els.resetLabel.textContent = `提示: ${state.refreshError.slice(0, 140)}`;
       els.resetLabel.className = 'pop-sub err-text';
     } else if (state.refreshNotice) {
       els.resetLabel.textContent = state.refreshNotice;
@@ -2244,8 +2249,22 @@
 
   function renderActionConfirm() {
     const pc = state.pendingConfirm;
-    if (!pc) {
+    const rc = state.pendingRetryConfirm;
+    if (!pc && !rc) {
       els.actionConfirmSlot.innerHTML = '';
+      return;
+    }
+    if (rc) {
+      els.actionConfirmSlot.innerHTML = `
+        <div class="confirm-bar is-warn">
+          <div><strong>确认从断点接续重试可写任务「${esc(rc.cleanTitle)}」？</strong></div>
+          <div class="muted" style="margin-top:3px">中断前 GPT 可能已修改部分工作区文件。接续重试会要求 GPT 先核查工作区现状再完成剩余工作，完成后自动通知左侧主会话继续。</div>
+          <div class="confirm-actions">
+            <button type="button" class="btn-retry-primary" id="btn-confirm-retry">确认接续重试</button>
+            <button type="button" class="btn-quiet" id="btn-cancel-retry">取消</button>
+          </div>
+        </div>
+      `;
       return;
     }
     els.actionConfirmSlot.innerHTML = `
@@ -2439,6 +2458,10 @@
           state.techInfoOpen,
           state.menuOpen,
           batchTargets.length,
+          Boolean(state.activeTurn),
+          Boolean(state.retryStatus && state.retryStatus.inFlight),
+          (state.retryStatus && state.retryStatus.sourceDispatchId) || '',
+          state.retrySubmittingDispatchId,
         ].join('|')
       : `empty:${state.sessions.length}:${state.modeFilter}:${state.searchQuery}`;
 
@@ -2571,6 +2594,7 @@
             <strong>${esc(roundTitle)}</strong>
             ${t.phase ? `<span class="round-phase">${esc(t.phase)}</span>` : ''}
             ${statusTagText ? `<span class="round-tag">${esc(statusTagText)}</span>` : ''}
+            ${t.retriedFromDispatchId ? `<span class="round-tag neutral">${t.initiatedBy === 'board_retry' ? '面板重试' : '接续重试'}</span>` : ''}
             ${t.sandbox && t.sandbox !== 'read-only' ? '<span class="round-tag neutral">可写工作区</span>' : ''}
           </span>`;
 
@@ -2633,6 +2657,20 @@
                 ? (isPreflightQuotaBlock ? '派发前检测到当前账号额度已满，未启动 GPT 轮次' : '额度已满，本轮未能完成')
                 : '本轮异常中断';
           const noteText = hasResponse ? `${baseNote}，以下是已收到的部分回复` : baseNote;
+          const canRetryTurn = Boolean(t.isLatestFailedTurn && !session.archived && !session.isLive && t.dispatchId);
+          const retryInFlight = Boolean(state.retryStatus && state.retryStatus.inFlight);
+          const isThisRetrying = Boolean(
+            (retryInFlight && state.retryStatus.sourceDispatchId === t.dispatchId) ||
+              state.retrySubmittingDispatchId === t.dispatchId
+          );
+          const isOtherBusy = Boolean(!isThisRetrying && (state.activeTurn || retryInFlight));
+          const retryTitle =
+            t.status === 'quota_exhausted'
+              ? '使用当前 Codex 账号立即重试本轮，完成后自动唤醒左侧主会话继续'
+              : '从上次断点接续重试本轮，完成后自动唤醒左侧主会话继续';
+          const retryBtnHtml = canRetryTurn
+            ? `<button type="button" class="btn-turn-retry" data-retry-dispatch-id="${esc(t.dispatchId)}" data-needs-write-confirm="${t.needsWriteConfirm ? '1' : '0'}" title="${esc(retryTitle)}"${isThisRetrying || isOtherBusy ? ' disabled' : ''}>${ICONS.retry}<span>${isThisRetrying ? '重试中…' : '立即重试'}</span></button>`
+            : '';
           const canResume = t.status !== 'quota_exhausted' && /^[0-9a-f-]{36}$/i.test(String(t.sessionId || ''));
           const cliBase = state.cliPrefix || 'python3 council_dispatch.py';
           const resumeCmd = `${cliBase} resume --session ${t.sessionId} "接续上一轮未完成的分析，保留已有结果，继续输出剩余内容。"`;
@@ -2640,8 +2678,8 @@
           const errOpen = state.openDetailsKeys.has(errDetKey) ? ' open' : '';
           failNoteHtml = `
             <div class="turn-note">
-              <span>${esc(noteText)}</span>
-              ${canResume ? `<button type="button" class="note-link" data-copy-text="${esc(resumeCmd)}">复制续接命令</button>` : ''}
+              <span class="turn-note-text">${esc(noteText)}</span>
+              ${retryBtnHtml ? `<span class="turn-note-actions">${retryBtnHtml}${canResume ? `<button type="button" class="note-link" data-copy-text="${esc(resumeCmd)}">复制续接命令</button>` : ''}</span>` : canResume ? `<button type="button" class="note-link" data-copy-text="${esc(resumeCmd)}">复制续接命令</button>` : ''}
               ${t.error ? `<details class="quiet-details note-raw" data-detail-key="${esc(errDetKey)}"${errOpen}><summary>原始错误</summary><code>${esc(t.error)}</code></details>` : ''}
             </div>`;
         }
@@ -2770,6 +2808,9 @@
     state.etag = '';
     state.sessions = [];
     state.activeTurn = null;
+    state.retryStatus = null;
+    state.retrySubmittingDispatchId = '';
+    state.seenRetryOutcomeId = '';
     state.selectedRootId = null;
     state.userReadingHistory = false;
     state.lastAutoFocusedDispatchId = '';
@@ -2779,6 +2820,7 @@
     state.menuOpen = false;
     state.techInfoOpen = false;
     state.pendingConfirm = null;
+    state.pendingRetryConfirm = null;
     showOpToast('', 'ok', 0);
     state.refreshError = '';
     state.refreshNotice = '';
@@ -2851,7 +2893,7 @@
     isHidden: isPaneHidden,
     getConversationId: currentConversationId,
     onConversationChanged: resetConversationScopedState,
-    hasActiveTurn: () => Boolean(state.activeTurn),
+    hasActiveTurn: () => Boolean(state.activeTurn || (state.retryStatus && state.retryStatus.inFlight)),
     tickLive: tickLiveTimers,
     refreshAges: refreshCompactAges,
     fetchState: ({ convId, force, signal, isBackground }) => {
@@ -2900,7 +2942,40 @@
         state.settings = data.settings;
       }
       state.activeTurn = data.activeTurn || null;
+      state.retryStatus = data.retryStatus || null;
       state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+
+      if (state.activeTurn || !(state.retryStatus && state.retryStatus.inFlight)) {
+        if (state.retrySubmittingDispatchId) {
+          const outcomeMatchesSub = Boolean(
+            state.retryStatus &&
+              state.retryStatus.lastOutcome &&
+              state.retryStatus.lastOutcome.sourceDispatchId === state.retrySubmittingDispatchId
+          );
+          if (state.activeTurn || outcomeMatchesSub) {
+            state.retrySubmittingDispatchId = '';
+          }
+        }
+      }
+
+      const retryOutcome = state.retryStatus && state.retryStatus.lastOutcome;
+      if (retryOutcome && retryOutcome.id && retryOutcome.id !== state.seenRetryOutcomeId) {
+        state.seenRetryOutcomeId = retryOutcome.id;
+        state.retrySubmittingDispatchId = '';
+        const toastKind = retryOutcome.ok
+          ? 'ok'
+          : retryOutcome.status === 'quota_exhausted' ||
+              retryOutcome.status === 'busy' ||
+              retryOutcome.status === 'interrupted'
+            ? 'warn'
+            : 'error';
+        if (retryOutcome.message) {
+          showOpToast(retryOutcome.message, toastKind, retryOutcome.ok ? 5200 : 6200);
+        }
+        if (retryOutcome.status === 'quota_exhausted') {
+          state.dismissedQuotaAlertKey = '';
+        }
+      }
 
       if (state.activeTurn && state.activeTurn.dispatchId) {
         const liveGroup = state.sessions.find((s) => s.liveDispatchId === state.activeTurn.dispatchId);
@@ -3085,6 +3160,7 @@
     state.userReadingHistory = !isTopSession;
     state.menuOpen = false;
     state.pendingConfirm = null;
+    state.pendingRetryConfirm = null;
     const liveGroup = state.activeTurn
       ? state.sessions.find((s) => s.liveDispatchId === state.activeTurn.dispatchId)
       : null;
@@ -3203,10 +3279,62 @@
     }
   }
 
+  async function triggerTurnRetry(dispatchId, allowWriteRetry = false) {
+    const did = String(dispatchId || '').trim();
+    if (!did || state.retrySubmittingDispatchId) return;
+    const reqConv = currentConversationId();
+    const reqEpoch = state.convEpoch;
+    state.retrySubmittingDispatchId = did;
+    state.pendingRetryConfirm = null;
+    renderDetail(true);
+    try {
+      const res = await apiFetch('/api/retry-turn', {
+        method: 'POST',
+        body: JSON.stringify({
+          dispatchId: did,
+          conversationId: reqConv,
+          allowWriteRetry: Boolean(allowWriteRetry),
+        }),
+      });
+      const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
+      if (state.convEpoch !== reqEpoch || currentConversationId() !== reqConv) return;
+      if (!data.ok) {
+        state.retrySubmittingDispatchId = '';
+        if (data.needsWriteConfirm) {
+          const cur = state.sessions.find((s) => s.rootSessionId === state.selectedRootId);
+          const { cleanTitle } = cur ? parseCleanTitle(cur.title, cur.mode) : { cleanTitle: '当前任务' };
+          state.pendingRetryConfirm = { dispatchId: did, cleanTitle };
+          renderDetail(true);
+          return;
+        }
+        renderDetail(true);
+        showOpToast(data.error || '发起重试失败', data.busy ? 'warn' : 'error', 5200);
+        return;
+      }
+      state.userReadingHistory = false;
+      showOpToast('已发起重试，完成后将自动继续左侧主会话', 'ok', 4200);
+      void pollState(true);
+      pollScheduler.scheduleTransient('retry-poll-kick', () => void pollState(true), 400, {
+        forcePollOnHide: true,
+      });
+    } catch {
+      if (state.convEpoch === reqEpoch && currentConversationId() === reqConv) {
+        state.retrySubmittingDispatchId = '';
+        renderDetail(true);
+        showOpToast('重试请求异常', 'error', 5000);
+      }
+    }
+  }
+
   function closeTopmostTransientLayer() {
     if (state.menuOpen) {
       state.menuOpen = false;
       renderDetail(true);
+      return true;
+    }
+    if (state.pendingRetryConfirm) {
+      state.pendingRetryConfirm = null;
+      renderActionConfirm();
       return true;
     }
     if (state.pendingConfirm) {
@@ -3351,6 +3479,39 @@
       renderDetail(true);
       return;
     }
+    if (e.target.closest('#btn-cancel-retry')) {
+      state.pendingRetryConfirm = null;
+      renderActionConfirm();
+      return;
+    }
+    if (e.target.closest('#btn-confirm-retry')) {
+      const rc = state.pendingRetryConfirm;
+      if (rc && rc.dispatchId) {
+        void triggerTurnRetry(rc.dispatchId, true);
+      }
+      return;
+    }
+
+    const retryBtn = e.target.closest('[data-retry-dispatch-id]');
+    if (retryBtn) {
+      if (retryBtn.disabled) return;
+      const did = retryBtn.getAttribute('data-retry-dispatch-id') || '';
+      const needsWrite = retryBtn.getAttribute('data-needs-write-confirm') === '1';
+      if (needsWrite) {
+        const cur = state.sessions.find((s) => s.rootSessionId === state.selectedRootId);
+        const { cleanTitle } = cur ? parseCleanTitle(cur.title, cur.mode) : { cleanTitle: '当前任务' };
+        state.pendingRetryConfirm = { dispatchId: did, cleanTitle };
+        state.pendingConfirm = null;
+        renderActionConfirm();
+        if (els.detailPane) {
+          els.detailPane.scrollTo({ top: 0, behavior: preferredScrollBehavior() });
+        }
+        return;
+      }
+      void triggerTurnRetry(did, false);
+      return;
+    }
+
     if (e.target.closest('#btn-cancel-del')) {
       state.pendingConfirm = null;
       renderActionConfirm();
@@ -3502,6 +3663,7 @@
     state.userReadingHistory = !isTopSession;
     state.menuOpen = false;
     state.pendingConfirm = null;
+    state.pendingRetryConfirm = null;
     const liveGroup = state.activeTurn
       ? state.sessions.find((s) => s.liveDispatchId === state.activeTurn.dispatchId)
       : null;

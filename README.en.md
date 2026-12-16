@@ -7,7 +7,7 @@
 **Heterogeneous Dual-Model Peer Debate, Consensus Co-Design & Adversarial Review Plugin for Google Antigravity**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.5.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.6.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -48,7 +48,7 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
 
 3. **Native Official `codex app-server` Connection & 3-Minute Fallback**
    - Drives your local official OpenAI Codex CLI (`codex app-server`) directly over stdio JSON-RPC—no third-party reverse-proxy gateways required, and `~/.codex/auth.json` is never modified.
-   - Displays active account email and multi-bucket 5h / 7d official rate limits, with automatic zero-click visible quota refresh whenever `~/.codex/auth.json` changes (guarded against stale cross-account cache overwrites). On quota exhaustion (`exit=10`), starts a non-blocking 3-minute account-switch timer and seamlessly falls back to **Gemini Carbon / Neon** if unchanged.
+   - Displays active account email and multi-bucket 5h / 7d official rate limits, with automatic zero-click visible quota refresh whenever `~/.codex/auth.json` changes (guarded against stale cross-account cache overwrites). On network drops or quota exhaustion (`exit=10`), preserves breakpoint context, supports 1-click **Retry** directly on the failed turn inside the `模型议会` panel (automatically waking and continuing the left main conversation once GPT finishes so you never have to wait out the 3-minute timer), or seamlessly resumes from the breakpoint after the 3-minute check without dropping the overarching task.
 
 4. **Automatic Conversation Archive/Delete Sync, Quiet Idle Sleep & Anti-Stall Watchdog**
    - Automatically syncs archive/unarchive states via single-connection batch RPCs (plus 1-click *"Archive settled topics"* in the panel) and hides deleted Antigravity conversations (after 3 consecutive local confirmations, without overriding manual user archives).

@@ -12,13 +12,16 @@ process.env.COUNCIL_BOARD_TEST = '1';
 const {
   buildBoardState,
   buildCleanChildEnv,
+  buildRetryHandoffMessage,
   cancelVerifiedActiveTurn,
   computeCodexAuthSig,
   conversationScopeKey,
+  createBoardRetryController,
   createLifecycleSyncController,
   decideGroupLifecycleSync,
   enqueueBoardSettingsUpdate,
   formatDispatchCliPrefix,
+  formatFriendlyCliError,
   isValidConversationId,
   mergeActiveTurnIntoSessions,
   readActiveTurn,
@@ -2026,4 +2029,236 @@ test('v4.5.0 Post-Review P1-09 / P2-01 / P2-02 / P2-03 / P2-06 hardening asserti
   hidden = true;
   sched.wakeIfVisible(); // parks & cancels transient timers -> must trigger onCancel reset!
   assert.equal(btn.textContent, '复制', 'Hiding pane must reset transient copy feedback immediately');
+});
+
+test('v4.6.0: friendly CLI error formatting, retry metadata, handoff message & board retry controller with auto-resume notification', async () => {
+  const { EventEmitter } = await import('node:events');
+
+  // 1) formatFriendlyCliError must never leak local python paths or raw "Command failed: python3.12 /Users/..."
+  assert.equal(
+    formatFriendlyCliError('', { killed: true, message: 'Command failed: python3.12 /Users/secret/council_dispatch.py quota' }, '刷新失败', '查询额度超时，请检查网络后重试'),
+    '查询额度超时，请检查网络后重试'
+  );
+  const cleanedPathErr = formatFriendlyCliError('[model-council] cannot read /Users/alice/private/spec.md', null, '操作失败');
+  assert.ok(!cleanedPathErr.includes('/Users/alice'), cleanedPathErr);
+  assert.ok(cleanedPathErr.includes('<path>'), cleanedPathErr);
+
+  // 2) buildRetryHandoffMessage includes full context and cleanly truncates >24KB responses with show command
+  const bigResp = 'X'.repeat(25000);
+  const handoffBig = buildRetryHandoffMessage(
+    'did-old-1',
+    {
+      dispatchId: 'did-new-2',
+      sessionId: '01a26c00-0000-7000-8000-000000000010',
+      rootSessionId: '01a26c00-0000-7000-8000-000000000010',
+      mode: 'resume',
+      phase: '终审签核',
+      sandbox: 'read-only',
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+      accountLabel: 'b@example.com',
+      response: bigResp,
+    },
+    'python3 council_dispatch.py'
+  );
+  assert.ok(handoffBig.includes('[ModelCouncil 面板重试已完成]'));
+  assert.ok(handoffBig.includes('source_dispatch_id: did-old-1'));
+  assert.ok(handoffBig.includes('dispatch_id: did-new-2'));
+  assert.ok(handoffBig.includes('python3 council_dispatch.py show --dispatch-id did-new-2'));
+
+  // 3) readSessions marks only the latest failed turn as isLatestFailedTurn & flags started write-mode turns
+  const td = mkdtempSync(join(tmpdir(), 'mc-v46-retry-'));
+  try {
+    const paths = resolveDataPaths(td);
+    const convA = '11111111-1111-4111-8111-111111111111';
+    const convB = '22222222-2222-4222-8222-222222222222';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const rows = [
+      // Topic 1: Turn 1 failed (superseded) -> Turn 2 ok -> Turn 3 failed (latest, read-only)
+      {
+        ts: nowSec - 300,
+        dispatch_id: 'did-t1-fail-old',
+        mode: 'discuss',
+        phase: '立论对撞',
+        status: 'timeout',
+        turn_started: true,
+        session_id: '01a26c00-1111-7000-8000-000000000001',
+        root_session_id: '01a26c00-1111-7000-8000-000000000001',
+        agy_conversation_id: convA,
+        title: '[研讨] 主题一',
+        sandbox: 'read-only',
+        prompt: 'prompt 1',
+        response: '',
+        error: 'timeout',
+      },
+      {
+        ts: nowSec - 200,
+        dispatch_id: 'did-t1-ok',
+        mode: 'resume',
+        phase: '立论对撞',
+        status: 'ok',
+        turn_started: true,
+        session_id: '01a26c00-1111-7000-8000-000000000001',
+        root_session_id: '01a26c00-1111-7000-8000-000000000001',
+        agy_conversation_id: convA,
+        title: '[研讨] 主题一',
+        sandbox: 'read-only',
+        prompt: 'prompt 2',
+        response: 'ok reply',
+        error: '',
+      },
+      {
+        ts: nowSec - 100,
+        dispatch_id: 'did-t1-fail-latest',
+        mode: 'resume',
+        phase: '终审签核',
+        status: 'quota_exhausted',
+        turn_started: true,
+        session_id: '01a26c00-1111-7000-8000-000000000001',
+        root_session_id: '01a26c00-1111-7000-8000-000000000001',
+        agy_conversation_id: convA,
+        title: '[研讨] 主题一',
+        sandbox: 'read-only',
+        prompt: 'prompt 3',
+        response: '部分回复',
+        error: 'usageLimitExceeded',
+      },
+      // Topic 2: Started write-mode failed turn
+      {
+        ts: nowSec - 50,
+        dispatch_id: 'did-write-fail',
+        mode: 'run',
+        phase: '编码协同',
+        status: 'timeout',
+        turn_started: true,
+        session_id: '01a26c00-2222-7000-8000-000000000002',
+        root_session_id: '01a26c00-2222-7000-8000-000000000002',
+        agy_conversation_id: convA,
+        title: '[编码] 主题二',
+        sandbox: 'workspace-write',
+        prompt: 'edit code',
+        response: '',
+        error: 'timeout',
+      },
+    ];
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf-8');
+
+    const parsed = readSessions(null, paths);
+    const topic1 = parsed.sessions.find((s) => s.rootSessionId === '01a26c00-1111-7000-8000-000000000001');
+    const topic2 = parsed.sessions.find((s) => s.rootSessionId === '01a26c00-2222-7000-8000-000000000002');
+    assert.equal(topic1.turns[0].isLatestFailedTurn, false, 'Superseded failed turn must NOT be retryable');
+    assert.equal(topic1.turns[1].isLatestFailedTurn, false);
+    assert.equal(topic1.turns[2].isLatestFailedTurn, true, 'Latest failed turn must be retryable');
+    assert.equal(topic1.turns[2].needsWriteConfirm, false);
+    assert.equal(topic2.turns[0].isLatestFailedTurn, true);
+    assert.equal(topic2.turns[0].needsWriteConfirm, true, 'Started write-mode turn must require confirmation');
+
+    // mergeActiveTurnIntoSessions clears isLatestFailedTurn while live
+    const merged = mergeActiveTurnIntoSessions(parsed.sessions, {
+      dispatchId: 'did-live-now',
+      mode: 'resume',
+      phase: '终审签核',
+      state: 'reasoning',
+      activity: 'GPT 正在重试…',
+      sessionId: '01a26c00-1111-7000-8000-000000000001',
+      rootSessionId: '01a26c00-1111-7000-8000-000000000001',
+      title: '[研讨] 主题一',
+      sandbox: 'read-only',
+      startedAt: nowSec,
+      updatedAt: nowSec,
+      prompt: 'retry',
+      partialResponse: '',
+    }, null);
+    const liveTopic1 = merged.find((s) => s.rootSessionId === '01a26c00-1111-7000-8000-000000000001');
+    assert.equal(liveTopic1.turns[2].isLatestFailedTurn, false, 'Live topic must suppress retry button on prior turn');
+
+    // 4) createBoardRetryController: guards, write confirm, quota-exhausted (no notify), success (notifies left conv)
+    const spawnedCalls = [];
+    const notifyCalls = [];
+    let currentFakeChild = null;
+    const fakeNow = () => 1_700_000_000_000;
+
+    const retryCtrl = createBoardRetryController({
+      now: fakeNow,
+      resolveDataPaths: () => paths,
+      isPidAlive: () => false,
+      spawnRetry: (scriptArgs, cid) => {
+        const ch = new EventEmitter();
+        ch.stdout = new EventEmitter();
+        ch.stderr = new EventEmitter();
+        ch.pid = 42424;
+        currentFakeChild = ch;
+        spawnedCalls.push({ scriptArgs, cid });
+        return ch;
+      },
+      notifyConversation: async (cid, msg, opts) => {
+        notifyCalls.push({ cid, msg, opts });
+        return { ok: true, error: '' };
+      },
+      formatDispatchCliPrefix: () => 'python3 council_dispatch.py',
+    });
+
+    // Cross-conv & superseded guards
+    assert.equal(retryCtrl.startRetry({ conversationId: convB, dispatchId: 'did-t1-fail-latest' }).ok, false);
+    assert.equal(retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-t1-fail-old' }).ok, false);
+
+    // Write-mode confirm gate
+    const wGate = retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-write-fail' });
+    assert.equal(wGate.ok, false);
+    assert.equal(wGate.needsWriteConfirm, true);
+
+    // Case A: Quota still exhausted (exit 10) -> MUST NOT notify left conversation!
+    const rQuota = retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-t1-fail-latest' });
+    assert.equal(rQuota.ok, true);
+    assert.equal(retryCtrl.getStatusForConversation(convA).inFlight, true);
+    // Duplicate retry while inFlight must be rejected as busy
+    const rBusy = retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-t1-fail-latest' });
+    assert.equal(rBusy.ok, false);
+    assert.equal(rBusy.busy, true);
+
+    // State ETag must change when retryStatus transitions from inFlight to outcome
+    const stInFlight = buildBoardState('', paths, () => false, {
+      conversationId: convA,
+      strictConversationScope: true,
+      retryStatus: retryCtrl.getStatusForConversation(convA),
+    });
+    assert.equal(stInFlight.retryStatus.inFlight, true);
+
+    currentFakeChild.emit('close', 10);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(notifyCalls.length, 0, 'Quota-exhausted retry must NEVER cancel/wake left conversation');
+    const stQuotaFail = retryCtrl.getStatusForConversation(convA);
+    assert.equal(stQuotaFail.inFlight, false);
+    assert.equal(stQuotaFail.lastOutcome.status, 'quota_exhausted');
+    const stBoardAfterQuota = buildBoardState(stInFlight.etag, paths, () => false, {
+      conversationId: convA,
+      strictConversationScope: true,
+      retryStatus: stQuotaFail,
+    });
+    assert.equal(stBoardAfterQuota.unchanged, false, 'ETag must invalidate when retry finishes');
+
+    // Case B: Successful retry (exit 0) -> MUST notify left conversation with handoff message!
+    const rOk = retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-t1-fail-latest' });
+    assert.equal(rOk.ok, true);
+    assert.ok(spawnedCalls[1].scriptArgs.includes('--no-record-preflight-quota'));
+    assert.ok(spawnedCalls[1].scriptArgs.includes('board_retry'));
+    currentFakeChild.stdout.emit(
+      'data',
+      '[model-council] mode=resume status=ok elapsed=12.4s\nsession_id: 01a26c00-1111-7000-8000-000000000001\nroot_session_id: 01a26c00-1111-7000-8000-000000000001\ndispatch_id: did-retried-ok\n--- CODEX RESPONSE ---\n终审签核通过，可以合并发布。\n'
+    );
+    currentFakeChild.emit('close', 0);
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(notifyCalls.length, 1, 'Successful retry must wake left main conversation');
+    assert.equal(notifyCalls[0].cid, convA);
+    assert.ok(notifyCalls[0].msg.includes('[ModelCouncil 面板重试已完成]'));
+    assert.ok(notifyCalls[0].msg.includes('did-retried-ok'));
+    assert.ok(notifyCalls[0].msg.includes('终审签核通过，可以合并发布。'));
+    const stDone = retryCtrl.getStatusForConversation(convA);
+    assert.equal(stDone.inFlight, false);
+    assert.equal(stDone.lastOutcome.ok, true);
+    assert.equal(stDone.lastOutcome.notified, true);
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
 });

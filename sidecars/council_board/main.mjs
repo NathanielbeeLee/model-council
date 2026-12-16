@@ -1,7 +1,7 @@
 /**
- * ModelCouncil Board (模型议会 v4.5.0) — In-Antigravity Minimalist Sidecar Backend.
+ * ModelCouncil Board (模型议会 v4.6.0) — In-Antigravity Minimalist Sidecar Backend.
  */
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const UI_VERSION = '4.5.0';
+const UI_VERSION = '4.6.0';
 const HISTORY_RETENTION_SEC = 30 * 86400;
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -241,6 +241,47 @@ export function formatDispatchCliPrefix() {
   const launcher = resolvePythonLauncher();
   const parts = [launcher.cmd, ...launcher.baseArgs, DISPATCH_SCRIPT];
   return parts.map(shellQuoteArg).join(' ');
+}
+
+export function formatFriendlyCliError(
+  stderr,
+  err,
+  fallback = '操作失败',
+  timeoutFallback = '请求超时，请检查网络后重试'
+) {
+  if (
+    err &&
+    (err.killed ||
+      err.code === 'ETIMEDOUT' ||
+      err.signal === 'SIGTERM' ||
+      /timed?\s*out/i.test(String(err.message || '')))
+  ) {
+    return timeoutFallback;
+  }
+  const sanitizePath = (s) =>
+    String(s || '')
+      .replace(/(?:\/Users\/|\/home\/|\/private\/var\/|[A-Za-z]:\\)[^\s"'`)]+/g, '<path>')
+      .replace(/^\[model-council\]\s*/i, '')
+      .trim();
+
+  const rawStderr = String(stderr || '').trim();
+  const rawErr = String((err && err.message) || '').trim();
+  const lines = (rawStderr || rawErr)
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const meaningful = lines.filter((l) => !/^Command failed:/i.test(l));
+  if (meaningful.length === 0) {
+    if (lines.some((l) => /timed?\s*out|SIGTERM/i.test(l))) {
+      return timeoutFallback;
+    }
+    return fallback;
+  }
+  const picked =
+    [...meaningful].reverse().find((l) => /\[model-council\]|error:|status=/i.test(l)) ||
+    meaningful[meaningful.length - 1];
+  const cleaned = sanitizePath(picked).slice(0, 160);
+  return cleaned || fallback;
 }
 
 function execDispatchScript(scriptArgs, timeoutMs = 24000) {
@@ -819,10 +860,34 @@ export function readSessions(
       prompt: String(t.prompt || ''),
       response: String(t.response || ''),
       error: String(t.error || ''),
+      turnStarted: Boolean(t.turn_started),
+      retriedFromDispatchId: String(t.retried_from_dispatch_id || ''),
+      initiatedBy: String(t.initiated_by || ''),
+      hasRetryablePayload: Boolean(
+        t.dispatch_id &&
+          !isConclude &&
+          turnStatus !== 'ok' &&
+          (String(t.prompt || '').trim() ||
+            (t.retry_spec && typeof t.retry_spec === 'object' && t.retry_spec.review_target))
+      ),
+      isLatestFailedTurn: false,
+      needsWriteConfirm: Boolean(sbx && sbx !== 'read-only' && t.turn_started === true),
     });
   }
 
   const allSessions = Array.from(grouped.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  for (const g of allSessions) {
+    let lastDialogue = null;
+    for (let i = g.turns.length - 1; i >= 0; i--) {
+      if (!g.turns[i].isConclude) {
+        lastDialogue = g.turns[i];
+        break;
+      }
+    }
+    if (lastDialogue && lastDialogue.status !== 'ok' && lastDialogue.hasRetryablePayload) {
+      lastDialogue.isLatestFailedTurn = true;
+    }
+  }
   const sessions = allSessions.filter((s) => !s.hidden);
   return { sessions, allSessions, totalTurns: visibleTurnCount, knownDispatchIds, nextExpirySec };
 }
@@ -886,6 +951,8 @@ function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, p
     waitingLong: reportedStreamIdle >= 30,
     sessionId: String(obj.session_id || ''),
     rootSessionId: String(obj.root_session_id || obj.session_id || ''),
+    retriedFromDispatchId: String(obj.retried_from_dispatch_id || ''),
+    initiatedBy: String(obj.initiated_by || ''),
     title: String(obj.title || '[进行中] GPT 协同任务'),
     workdir: wd,
     workspaceName: wd ? basename(wd) || wd : 'idea',
@@ -1048,9 +1115,16 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
       liveActivity: liveActivityText,
       response: fallbackResponse,
       error: '',
+      retriedFromDispatchId: activeTurn.retriedFromDispatchId || '',
+      initiatedBy: activeTurn.initiatedBy || '',
+      isLatestFailedTurn: false,
+      needsWriteConfirm: false,
     };
     const modesPresent = Array.isArray(orig.modesPresent) ? orig.modesPresent.slice() : [];
     if (!modesPresent.includes(effCategory)) modesPresent.push(effCategory);
+    const baseTurns = orig.turns.map((t) =>
+      t.isLatestFailedTurn ? Object.assign({}, t, { isLatestFailedTurn: false }) : t
+    );
     const updatedGroup = Object.assign({}, orig, {
       archived: false,
       hidden: false,
@@ -1074,7 +1148,7 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
         (typeof orig.discussionRounds === 'number' ? orig.discussionRounds : 0) +
         (effCategory === 'discuss' ? 1 : 0),
       updatedAt: Math.max(orig.updatedAt || 0, activeTurn.updatedAt || activeTurn.startedAt || nowSec),
-      turns: orig.turns.concat([liveTurn]),
+      turns: baseTurns.concat([liveTurn]),
     });
     sessions[matchIdx] = updatedGroup;
     return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -1115,6 +1189,10 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
     liveActivity: liveActivityText,
     response: fallbackResponse,
     error: '',
+    retriedFromDispatchId: activeTurn.retriedFromDispatchId || '',
+    initiatedBy: activeTurn.initiatedBy || '',
+    isLatestFailedTurn: false,
+    needsWriteConfirm: false,
   };
   const newGroup = {
     rootSessionId: liveRootId,
@@ -1274,6 +1352,14 @@ export function buildBoardState(
 
   const strictScope = Boolean(options && options.strictConversationScope);
   const convId = String((options && options.conversationId) || '').trim();
+  const retryStatus = (options && options.retryStatus) || null;
+  const retrySig = retryStatus
+    ? `${retryStatus.inFlight ? 1 : 0}:${retryStatus.sourceDispatchId || ''}:${
+        retryStatus.lastOutcome
+          ? `${retryStatus.lastOutcome.id}:${retryStatus.lastOutcome.ok ? 1 : 0}:${retryStatus.lastOutcome.status || ''}:${retryStatus.lastOutcome.notified ? 1 : 0}`
+          : 'none'
+      }`
+    : '';
   const sharedMetaSig = `${quotaStat}|${settingsStat}|${currentAuthSig}`;
 
   if (strictScope || convId) {
@@ -1327,8 +1413,9 @@ export function buildBoardState(
     const activeSig = activeTurn
       ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
       : 'idle';
+    const etagInput = `${UI_VERSION}|conv:${convId}|${sharedMetaSig}|${scopedHistorySig}|${activeSig}${retrySig ? `|${retrySig}` : ''}`;
     const etag = createHash('sha256')
-      .update(`${UI_VERSION}|conv:${convId}|${sharedMetaSig}|${scopedHistorySig}|${activeSig}`)
+      .update(etagInput)
       .digest('hex')
       .slice(0, 20);
     if (clientEtag && clientEtag === etag) {
@@ -1358,6 +1445,7 @@ export function buildBoardState(
       quota: effectiveQuota,
       settings,
       activeTurn,
+      retryStatus,
       sessions,
       totalTurns: scopedTurnCount,
       serverTime: Date.now(),
@@ -1370,7 +1458,7 @@ export function buildBoardState(
     : 'idle';
   const unscopedExpirySig = `${allVisibleSessions.length}:${totalTurns}`;
   const etag = createHash('sha256')
-    .update(`${UI_VERSION}|${diskSig}|${unscopedExpirySig}|${currentAuthSig}|${activeSig}`)
+    .update(`${UI_VERSION}|${diskSig}|${unscopedExpirySig}|${currentAuthSig}|${activeSig}${retrySig ? `|${retrySig}` : ''}`)
     .digest('hex')
     .slice(0, 20);
 
@@ -1397,6 +1485,7 @@ export function buildBoardState(
     quota: effectiveQuota,
     settings,
     activeTurn,
+    retryStatus,
     sessions,
     totalTurns: totalTurns + (activeTurn ? 1 : 0),
     serverTime: Date.now(),
@@ -1480,9 +1569,7 @@ export function triggerQuotaRefresh(
         notice: '',
         error: ok
           ? ''
-          : String(stderr || (err && err.message) || '刷新额度失败')
-              .trim()
-              .slice(0, 200),
+          : formatFriendlyCliError(stderr, err, '刷新额度失败', '查询额度超时，请检查网络后重试'),
       };
     })
     .finally(() => {
@@ -1530,7 +1617,7 @@ async function updateBoardSettings(payload = {}) {
   if (code !== 0) {
     return {
       ok: false,
-      error: String(stderr || (err && err.message) || '保存设置失败').trim().slice(0, 200),
+      error: formatFriendlyCliError(stderr, err, '保存设置失败', '保存设置超时，请稍后再试'),
     };
   }
   let parsed = null;
@@ -1692,7 +1779,7 @@ export async function runSessionCleanupAction(
     results,
     succeededCount,
     totalCount: sids.length,
-    error: String(stderr || (err && err.message) || '操作失败').trim().slice(0, 200),
+    error: formatFriendlyCliError(stderr, err, '操作失败', '操作超时，请稍后再试'),
   };
 }
 
@@ -2363,10 +2450,511 @@ export function cancelVerifiedActiveTurn(
   return { ok: true, dispatchId: active.dispatchId, pid: active.pid };
 }
 
+const MAX_HANDOFF_RESPONSE_CHARS = 24000;
+const RETRY_OUTCOME_TTL_MS = 5 * 60 * 1000;
+
+export function buildRetryHandoffMessage(sourceDispatchId, completedTurn, cliPrefix = '') {
+  const newDid = String((completedTurn && completedTurn.dispatchId) || '').trim();
+  const sid = String((completedTurn && completedTurn.sessionId) || '').trim();
+  const rootSid = String((completedTurn && completedTurn.rootSessionId) || sid).trim();
+  const mode = String((completedTurn && completedTurn.mode) || 'resume').trim();
+  const phase = String((completedTurn && completedTurn.phase) || '').trim();
+  const sandbox = String((completedTurn && completedTurn.sandbox) || 'read-only').trim();
+  const model = String((completedTurn && completedTurn.model) || '').trim();
+  const effort = String((completedTurn && completedTurn.effort) || '').trim();
+  const account = String(
+    (completedTurn && (completedTurn.accountLabel || (completedTurn.accountFp ? `#${completedTurn.accountFp}` : ''))) || ''
+  ).trim();
+  const rawResp = String((completedTurn && completedTurn.response) || '').trim();
+
+  let bodyResp = rawResp;
+  if (bodyResp.length > MAX_HANDOFF_RESPONSE_CHARS) {
+    const showCmd = `${cliPrefix || 'python3 council_dispatch.py'} show --dispatch-id ${newDid}`;
+    bodyResp =
+      `${bodyResp.slice(0, MAX_HANDOFF_RESPONSE_CHARS)}\n\n` +
+      `[回复较长已截断，完整内容请执行：${showCmd}]`;
+  }
+
+  const metaLines = [
+    '[ModelCouncil 面板重试已完成] 用户已在右侧「模型议会」面板手动重试并完成了之前中断的 GPT 轮次，请立即接续主会话上次中断的任务进度，切勿中断任务或重复派发同一轮次。',
+    '',
+    '- retry_status: ok',
+    `- source_dispatch_id: ${sourceDispatchId || 'unknown'}`,
+    `- dispatch_id: ${newDid || 'unknown'}`,
+    `- session_id: ${sid || 'unknown'}`,
+    `- root_session_id: ${rootSid || 'unknown'}`,
+    `- mode: ${mode}${phase ? ` | phase: ${phase}` : ''} | sandbox: ${sandbox}`,
+    `- model: ${model || 'default'}${effort ? ` (effort=${effort})` : ''}${account ? ` | account: ${account}` : ''}`,
+    '- history_saved: true',
+  ];
+
+  if (bodyResp) {
+    metaLines.push('', '--- CODEX RESPONSE ---', bodyResp, '--- END CODEX RESPONSE ---');
+  }
+
+  metaLines.push(
+    '',
+    '[接续指令]',
+    '1. 若主会话此前因额度满设置了 3 分钟等待定时器，本通知已自动唤醒主会话（无需再等待或重新执行 quota 轮询）。',
+    `2. 若此前尚未处理 dispatch_id=${newDid || '本次重试'} 的结果，请直接吸收上述 GPT 回复，从上次断点继续推进剩余任务步骤（如继续下一轮交锋、conclude 落槌、代码修改验证或最终交付）。`,
+    `3. 若主会话已通过 wait 读取并处理过 dispatch_id=${newDid || '本次重试'}，请忽略本条重复通知；切勿重复重跑 source_dispatch_id=${sourceDispatchId || '原轮次'}。`
+  );
+
+  return metaLines.join('\n');
+}
+
+async function resolveConversationProjectId(conversationId, lsOrigin, csrfToken) {
+  if (!lsOrigin || !csrfToken || !isValidConversationId(conversationId)) return '';
+  try {
+    const res = await fetch(`${lsOrigin}/product.v1.ConversationService/GetConversation`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'connect-protocol-version': '1',
+        'x-antigravity-csrf-token': csrfToken,
+        'x-codeium-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({ conversationId }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) return '';
+    const body = await res.json();
+    const conv = body && typeof body.conversation === 'object' ? body.conversation : body;
+    const meta = conv && typeof conv.metadata === 'object' ? conv.metadata : null;
+    return String((meta && (meta.projectId || meta.project_id)) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export async function sendConversationResumeNotification(
+  conversationId,
+  message,
+  { title = 'ModelCouncil 重试完成', env = process.env, execRunner = execFile } = {}
+) {
+  const cid = String(conversationId || '').trim();
+  const msg = String(message || '').trim();
+  if (!isValidConversationId(cid) || !msg) {
+    return { ok: false, error: 'invalid_conversation_or_message' };
+  }
+  const lsOrigin = resolveLoopbackLsOrigin(env.ANTIGRAVITY_LS_ADDRESS || '');
+  const csrfToken = String(env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!lsOrigin || !csrfToken) {
+    return { ok: false, error: 'standalone_no_ls' };
+  }
+
+  const projectId = await resolveConversationProjectId(cid, lsOrigin, csrfToken);
+  const exe = String(env.ANTIGRAVITY_AGENTAPI_EXE || '').trim();
+  const file = exe || 'agentapi';
+  const safeTitle = String(title || 'ModelCouncil 重试完成').replace(/[\r\n]/g, ' ').slice(0, 80);
+  const safeMsg = msg.startsWith('-') ? `[ModelCouncil] ${msg}` : msg;
+  const args = [
+    ...(exe ? ['agentapi'] : []),
+    'send-message',
+    '--title',
+    safeTitle,
+    cid,
+    safeMsg,
+  ];
+  const childEnv = Object.assign({}, env);
+  if (projectId) {
+    childEnv.ANTIGRAVITY_PROJECT_ID = projectId;
+  }
+
+  return await new Promise((resolvePromise) => {
+    execRunner(file, args, { timeout: 12000, env: childEnv, maxBuffer: 1024 * 1024 }, (err, _stdout, stderr) => {
+      if (err) {
+        resolvePromise({
+          ok: false,
+          error: formatFriendlyCliError(stderr, err, '通知主会话失败', '通知主会话超时'),
+        });
+        return;
+      }
+      resolvePromise({ ok: true, error: '' });
+    });
+  });
+}
+
+function parseDispatchStdoutFields(stdoutText) {
+  const out = {
+    status: '',
+    dispatchId: '',
+    sessionId: '',
+    rootSessionId: '',
+    response: '',
+    error: '',
+  };
+  const s = String(stdoutText || '');
+  const mSt = s.match(/\[model-council\][^\n]*\bstatus=([a-zA-Z0-9_-]+)/);
+  if (mSt) out.status = mSt[1];
+  const mDid = s.match(/^dispatch_id:\s*(\S+)/m);
+  if (mDid) out.dispatchId = mDid[1].trim();
+  const mSid = s.match(/^session_id:\s*(\S+)/m);
+  if (mSid) out.sessionId = mSid[1].trim();
+  const mRoot = s.match(/^root_session_id:\s*(\S+)/m);
+  if (mRoot) out.rootSessionId = mRoot[1].trim();
+  const mErr = s.match(/^error:\s*(.+)$/m);
+  if (mErr) out.error = mErr[1].trim();
+  const marker = '--- CODEX RESPONSE ---\n';
+  const mIdx = s.indexOf(marker);
+  if (mIdx !== -1) {
+    out.response = s.slice(mIdx + marker.length).trim();
+  }
+  return out;
+}
+
+function findTurnRecordByDispatchId(paths, dispatchId, convId, pidCheck = isPidAlive) {
+  if (!dispatchId) return null;
+  invalidateRuntimeCaches();
+  const { allSessions } = getParsedHistoryAndQuota(paths, pidCheck);
+  for (const g of allSessions || []) {
+    if (convId && !sessionMatchesConversation(g, convId)) continue;
+    for (let i = (g.turns || []).length - 1; i >= 0; i--) {
+      const t = g.turns[i];
+      if (t && t.dispatchId === dispatchId) {
+        return Object.assign({}, t, { rootSessionId: g.rootSessionId });
+      }
+    }
+  }
+  return null;
+}
+
+export function createBoardRetryController(deps = {}) {
+  const now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+  const getPaths =
+    typeof deps.resolveDataPaths === 'function' ? deps.resolveDataPaths : resolveDataPaths;
+  const pidCheck = typeof deps.isPidAlive === 'function' ? deps.isPidAlive : isPidAlive;
+  const loadParsed =
+    typeof deps.getParsedHistoryAndQuota === 'function'
+      ? deps.getParsedHistoryAndQuota
+      : (paths) => getParsedHistoryAndQuota(paths, pidCheck);
+  const loadActiveForConv =
+    typeof deps.readActiveTurnForConversation === 'function'
+      ? deps.readActiveTurnForConversation
+      : (cid, knownIds, paths) => readActiveTurnForConversation(cid, knownIds, paths, pidCheck);
+  const spawnRetry =
+    typeof deps.spawnRetry === 'function'
+      ? deps.spawnRetry
+      : (scriptArgs, convId) => {
+          const launcher = resolvePythonLauncher();
+          const fullArgs = [...launcher.baseArgs, DISPATCH_SCRIPT, ...scriptArgs];
+          const childEnv = Object.assign(buildCleanChildEnv(), {
+            ANTIGRAVITY_CONVERSATION_ID: convId,
+          });
+          return spawn(launcher.cmd, fullArgs, {
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+        };
+  const notifyConversation =
+    typeof deps.notifyConversation === 'function'
+      ? deps.notifyConversation
+      : sendConversationResumeNotification;
+  const findSavedTurn =
+    typeof deps.findTurnRecord === 'function'
+      ? deps.findTurnRecord
+      : (paths, did, cid) => findTurnRecordByDispatchId(paths, did, cid, pidCheck);
+  const getCliPrefix =
+    typeof deps.formatDispatchCliPrefix === 'function'
+      ? deps.formatDispatchCliPrefix
+      : formatDispatchCliPrefix;
+
+  const inflightByConv = new Map();
+  const lastOutcomeByConv = new Map();
+  let seq = 1;
+
+  function getStatusForConversation(convId) {
+    const cid = String(convId || '').trim();
+    if (!cid) return null;
+    const inflight = inflightByConv.get(cid) || null;
+    let outcome = lastOutcomeByConv.get(cid) || null;
+    if (outcome && now() - outcome.ts > RETRY_OUTCOME_TTL_MS) {
+      lastOutcomeByConv.delete(cid);
+      outcome = null;
+    }
+    if (!inflight && !outcome) {
+      return { inFlight: false, sourceDispatchId: '', lastOutcome: null };
+    }
+    return {
+      inFlight: Boolean(inflight),
+      sourceDispatchId: inflight ? inflight.sourceDispatchId : '',
+      lastOutcome: outcome ? Object.assign({}, outcome) : null,
+    };
+  }
+
+  function startRetry(payload = {}) {
+    const cid = String(payload.conversationId || '').trim();
+    const did = String(payload.dispatchId || '').trim();
+    const allowWriteRetry = Boolean(payload.allowWriteRetry);
+    if (!isValidConversationId(cid)) {
+      return { ok: false, error: '未识别到当前会话上下文，拒绝执行重试' };
+    }
+    if (!did) {
+      return { ok: false, error: '缺少待重试轮次的调度标识' };
+    }
+    if (inflightByConv.has(cid)) {
+      return { ok: false, busy: true, error: '当前会话已有重试任务正在运行，请稍候' };
+    }
+
+    const paths = getPaths();
+    invalidateRuntimeCaches();
+    const { allSessions, knownDispatchIds } = loadParsed(paths);
+    const live = loadActiveForConv(cid, knownDispatchIds, paths);
+    if (live) {
+      return { ok: false, busy: true, error: '当前会话已有任务正在运行，请等待完成或先终止后再重试' };
+    }
+
+    let targetGroup = null;
+    let targetTurn = null;
+    for (const g of allSessions || []) {
+      if (!sessionMatchesConversation(g, cid)) continue;
+      const found = (g.turns || []).find((t) => t && t.dispatchId === did);
+      if (found) {
+        targetGroup = g;
+        targetTurn = found;
+        break;
+      }
+    }
+    if (!targetGroup || !targetTurn) {
+      return { ok: false, error: '未在当前会话中找到该记录，拒绝跨会话重试' };
+    }
+    if (targetGroup.archived || targetGroup.hidden) {
+      return { ok: false, error: '该议题已归档，请先取消归档后再重试' };
+    }
+    if (targetTurn.isConclude || targetTurn.status === 'ok') {
+      return { ok: false, error: '仅支持重试未完成或中断的轮次' };
+    }
+    if (!targetTurn.isLatestFailedTurn) {
+      return { ok: false, error: '该轮次之后已有新的已完成轮次，无需重复重试' };
+    }
+    if (targetTurn.needsWriteConfirm && !allowWriteRetry) {
+      return {
+        ok: false,
+        needsWriteConfirm: true,
+        error: '该轮次拥有可写工作区权限且已启动执行，请确认后从断点接续重试',
+      };
+    }
+
+    const scriptArgs = [
+      'retry',
+      '--dispatch-id',
+      did,
+      '--conversation',
+      cid,
+      '--initiated-by',
+      'board_retry',
+      '--no-record-preflight-quota',
+      '--lock-timeout',
+      '1.5',
+    ];
+    if (allowWriteRetry) {
+      scriptArgs.push('--allow-write-retry');
+    }
+
+    let child = null;
+    try {
+      child = spawnRetry(scriptArgs, cid);
+    } catch (err) {
+      return {
+        ok: false,
+        error: formatFriendlyCliError('', err, '启动重试进程失败'),
+      };
+    }
+
+    const token = `retry-${now()}-${seq++}`;
+    const entry = {
+      token,
+      sourceDispatchId: did,
+      startedAt: now(),
+      pid: child && child.pid ? child.pid : 0,
+    };
+    inflightByConv.set(cid, entry);
+
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    const appendBounded = (cur, chunk, limit = 65536) => {
+      const next = cur + String(chunk || '');
+      return next.length > limit ? next.slice(next.length - limit) : next;
+    };
+    if (child.stdout && typeof child.stdout.on === 'function') {
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf = appendBounded(stdoutBuf, chunk, 131072);
+      });
+    }
+    if (child.stderr && typeof child.stderr.on === 'function') {
+      child.stderr.on('data', (chunk) => {
+        stderrBuf = appendBounded(stderrBuf, chunk, 32768);
+      });
+    }
+
+    let settled = false;
+    const finishRetry = async (exitCode, spawnErr = null) => {
+      if (settled) return;
+      settled = true;
+      if (inflightByConv.get(cid) === entry) {
+        inflightByConv.delete(cid);
+      }
+      invalidateRuntimeCaches();
+
+      if (spawnErr) {
+        lastOutcomeByConv.set(cid, {
+          id: token,
+          ts: now(),
+          ok: false,
+          status: 'error',
+          sourceDispatchId: did,
+          newDispatchId: '',
+          notified: false,
+          message: `重试启动失败：${formatFriendlyCliError(stderrBuf, spawnErr, '进程异常')}`,
+        });
+        return;
+      }
+
+      const parsed = parseDispatchStdoutFields(stdoutBuf);
+      const newDid = parsed.dispatchId || '';
+
+      if (exitCode === 0) {
+        const savedTurn =
+          (newDid && findSavedTurn(paths, newDid, cid)) || {
+            dispatchId: newDid,
+            sessionId: parsed.sessionId || targetTurn.sessionId || '',
+            rootSessionId: parsed.rootSessionId || targetGroup.rootSessionId || '',
+            mode: targetTurn.mode || 'resume',
+            phase: targetTurn.phase || '',
+            sandbox: targetTurn.sandbox || 'read-only',
+            model: targetTurn.model || targetGroup.model || '',
+            effort: targetTurn.effort || targetGroup.effort || '',
+            accountLabel: '',
+            accountFp: '',
+            response: parsed.response || '',
+          };
+        const handoffMsg = buildRetryHandoffMessage(did, savedTurn, getCliPrefix());
+        let notifyRes = { ok: false, error: 'notify_failed' };
+        try {
+          notifyRes = await notifyConversation(cid, handoffMsg, {
+            title: 'ModelCouncil 重试完成',
+          });
+        } catch (nErr) {
+          notifyRes = { ok: false, error: formatFriendlyCliError('', nErr, '通知主会话失败') };
+        }
+        lastOutcomeByConv.set(cid, {
+          id: token,
+          ts: now(),
+          ok: true,
+          status: 'ok',
+          sourceDispatchId: did,
+          newDispatchId: newDid,
+          notified: Boolean(notifyRes && notifyRes.ok),
+          message:
+            notifyRes && notifyRes.ok
+              ? '重试完成，已自动通知左侧主会话继续'
+              : '重试已完成，请切回左侧主会话继续',
+        });
+        return;
+      }
+
+      if (exitCode === 10) {
+        lastOutcomeByConv.set(cid, {
+          id: token,
+          ts: now(),
+          ok: false,
+          status: 'quota_exhausted',
+          sourceDispatchId: did,
+          newDispatchId: newDid,
+          notified: false,
+          message: '当前账号额度仍已满，请先切换 Codex 账号后再点击重试',
+        });
+        return;
+      }
+
+      if (exitCode === 130) {
+        lastOutcomeByConv.set(cid, {
+          id: token,
+          ts: now(),
+          ok: false,
+          status: 'interrupted',
+          sourceDispatchId: did,
+          newDispatchId: newDid,
+          notified: false,
+          message: '已中止本次重试，可随时再次重试',
+        });
+        return;
+      }
+
+      if (exitCode === 11) {
+        lastOutcomeByConv.set(cid, {
+          id: token,
+          ts: now(),
+          ok: false,
+          status: 'busy',
+          sourceDispatchId: did,
+          newDispatchId: '',
+          notified: false,
+          message: '当前会话已有任务正在运行，请稍后再试',
+        });
+        return;
+      }
+
+      const failStatus = parsed.status || 'error';
+      const nonHeartbeatStderr = String(stderrBuf || '')
+        .split(/\r?\n/)
+        .filter((l) => !/\[model-council\]\s*(?:started\s+mode=|\[\+\d+s\]\s*state=)/i.test(l))
+        .join('\n')
+        .trim();
+      const detail = formatFriendlyCliError(parsed.error || nonHeartbeatStderr, null, '重试未完成');
+      lastOutcomeByConv.set(cid, {
+        id: token,
+        ts: now(),
+        ok: false,
+        status: failStatus,
+        sourceDispatchId: did,
+        newDispatchId: newDid,
+        notified: false,
+        message:
+          failStatus === 'timeout'
+            ? '本次重试超时，已保留进度，可点击重试继续'
+            : `重试未完成：${detail}`,
+      });
+    };
+
+    if (typeof child.on === 'function') {
+      child.on('error', (err) => {
+        void finishRetry(1, err);
+      });
+      child.on('close', (code) => {
+        void finishRetry(typeof code === 'number' ? code : 1, null);
+      });
+    }
+
+    return {
+      ok: true,
+      started: true,
+      retryToken: token,
+      sourceDispatchId: did,
+    };
+  }
+
+  function getDebugSnapshot() {
+    return {
+      inflightCount: inflightByConv.size,
+      inflightConvs: Array.from(inflightByConv.keys()),
+      outcomesCount: lastOutcomeByConv.size,
+    };
+  }
+
+  return {
+    startRetry,
+    getStatusForConversation,
+    getDebugSnapshot,
+  };
+}
+
 if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '1') {
   const { SidecarApp, Response } = await import('sidecar_sdk');
   const app = new SidecarApp();
   const lifecycleController = createLifecycleSyncController();
+  const retryController = createBoardRetryController();
 
   app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
   app.page(
@@ -2389,9 +2977,11 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
     (data) => {
       const paths = resolveDataPaths();
       const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
+      const cid = bound.ok ? bound.conversationId : '';
       const res = buildBoardState(data && data.etag ? String(data.etag) : '', paths, isPidAlive, {
-        conversationId: bound.ok ? bound.conversationId : '',
+        conversationId: cid,
         strictConversationScope: true,
+        retryStatus: cid ? retryController.getStatusForConversation(cid) : null,
       });
       lifecycleController.noteStatePoll(res.settings || readSettings(paths));
       return res;
@@ -2440,6 +3030,20 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
       }
       return cancelVerifiedActiveTurn(
         Object.assign({}, data || {}, { conversationId: bound.conversationId, enforceConversationScope: true })
+      );
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/retry-turn',
+    (data) => {
+      const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
+      if (!bound.ok) {
+        return { ok: false, error: '请求会话标识与当前宿主会话不一致，已拒绝' };
+      }
+      return retryController.startRetry(
+        Object.assign({}, data || {}, { conversationId: bound.conversationId })
       );
     },
     'POST'
