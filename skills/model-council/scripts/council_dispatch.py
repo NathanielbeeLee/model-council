@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ModelCouncil (模型议会) — Official-direct Codex App-Server peer orchestrator for Antigravity (v4.7.0)."""
+"""ModelCouncil (模型议会) — Official-direct Codex App-Server peer orchestrator for Antigravity (v4.7.1)."""
 from __future__ import annotations
 
 import argparse
@@ -463,8 +463,14 @@ def settings_file_lock(timeout_sec: float = 5.0):
         os.close(fd)
 
 
-def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
+class AuthSwitchedError(RuntimeError):
+    """Raised when Codex auth.json changes before a settings mutation commits."""
+
+
+def save_settings(updates: dict[str, Any], *, expected_auth_sig: str = "") -> dict[str, Any]:
     with settings_file_lock(timeout_sec=5.0):
+        if expected_auth_sig and compute_codex_auth_sig() != expected_auth_sig:
+            raise AuthSwitchedError("auth_switched")
         cur = load_settings()
         for k in ("strategy", "fixed_model", "secondary_model", "default_effort", "auto_sync_lifecycle"):
             if k in updates and updates[k] is not None:
@@ -510,21 +516,34 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
             cur["account_concurrency"] = acct_map
         if "bump_account_concurrency" in updates and updates["bump_account_concurrency"] is not None:
             bump_spec = updates["bump_account_concurrency"]
+            bump_mode = "increment"
             if isinstance(bump_spec, str):
                 bump_fp = bump_spec.strip()
                 min_lim = 0
             elif isinstance(bump_spec, dict):
                 bump_fp = str(bump_spec.get("account_fp") or "").strip()
                 min_lim = int(bump_spec.get("min_limit") or 0)
+                if str(bump_spec.get("mode") or "").strip() == "at_least":
+                    bump_mode = "at_least"
             else:
                 raise ValueError("Invalid bump_account_concurrency payload")
             if not _is_valid_account_fp(bump_fp):
                 raise ValueError(f"Invalid account_fp for concurrency bump: {bump_fp}")
             cur_eff = get_account_concurrency_limit(cur, bump_fp)
-            next_lim = min(MAX_ACCOUNT_CONCURRENCY, max(cur_eff + 1, min_lim))
-            acct_map = dict(cur.get("account_concurrency") or {})
-            acct_map[bump_fp] = next_lim
-            cur["account_concurrency"] = acct_map
+            if bump_mode == "at_least":
+                target_min = min(MAX_ACCOUNT_CONCURRENCY, max(1, min_lim))
+                if cur_eff >= target_min:
+                    if len(updates) == 1:
+                        return cur
+                else:
+                    acct_map = dict(cur.get("account_concurrency") or {})
+                    acct_map[bump_fp] = target_min
+                    cur["account_concurrency"] = acct_map
+            else:
+                next_lim = min(MAX_ACCOUNT_CONCURRENCY, max(cur_eff + 1, min_lim))
+                acct_map = dict(cur.get("account_concurrency") or {})
+                acct_map[bump_fp] = next_lim
+                cur["account_concurrency"] = acct_map
         if cur["strategy"] not in ("auto", "balanced", "fixed"):
             cur["strategy"] = "auto"
         if cur["strategy"] == "fixed" and not str(cur.get("fixed_model") or "").strip():
@@ -770,17 +789,22 @@ def _account_gate_lock(account_fp: str, timeout_sec: float = 5.0):
 
 def try_acquire_account_slot(
     account_fp: str,
-    limit: int,
     dispatch_id: str,
-    bypass: bool = False,
-) -> tuple[dict[str, Any] | None, int, int]:
-    """Atomically probe per-account OS slot locks under a <2ms gate lock.
-    Lock DAG order: `dispatch-<conv>.lock` -> `acct-<fp>-gate.lock` -> `acct-<fp>-slot-k.lock` -> leaf locks.
-    Returns `(slot_handle_or_None, active_locked_count_before_us, effective_limit)`.
+    *,
+    action: str | None = None,
+    expected_auth_sig: str = "",
+) -> tuple[dict[str, Any] | None, int, int, str]:
+    """Atomically read latest concurrency settings and probe per-account OS slot locks under a <2ms gate lock.
+    Lock DAG order: `dispatch-<conv>.lock` -> `acct-<fp>-gate.lock` -> `acct-<fp>-slot-k.lock` -> `settings.lock`.
+    `MAX_ACCOUNT_CONCURRENCY` (6) is a hard physical ceiling; never returns a lockless handle.
+    Returns `(slot_handle_or_None, active_locked_count_before_us, effective_limit, reason)`.
     """
-    eff_limit = max(1, min(MAX_ACCOUNT_CONCURRENCY, int(limit or DEFAULT_ACCOUNT_CONCURRENCY)))
     key = _safe_account_lock_key(account_fp)
     with _account_gate_lock(key, timeout_sec=5.0):
+        fresh_cfg = load_settings()
+        eff_limit = get_account_concurrency_limit(fresh_cfg, account_fp)
+        if expected_auth_sig and compute_codex_auth_sig() != expected_auth_sig:
+            return None, 0, eff_limit, "auth_switched"
         locked_count = 0
         candidate_fd: int | None = None
         candidate_idx = -1
@@ -801,38 +825,57 @@ def try_acquire_account_slot(
                     os.close(fd)
                     locked_count += 1
 
-            can_enter = bool(bypass) or (locked_count < eff_limit)
-            if can_enter:
-                if candidate_fd is not None:
-                    meta = (
-                        f"pid={os.getpid()} ts={int(time.time())} "
-                        f"dispatch_id={dispatch_id or 'turn'} account_fp={key} "
-                        f"slot={candidate_idx} bypass={int(bool(bypass))}\n"
+            if candidate_fd is None:
+                return None, locked_count, eff_limit, "ceiling_full"
+
+            is_bypass = action == "bypass_once"
+            is_bump = action == "bump_and_start"
+
+            if is_bump and locked_count >= eff_limit:
+                if expected_auth_sig and compute_codex_auth_sig() != expected_auth_sig:
+                    return None, locked_count, eff_limit, "auth_switched"
+                try:
+                    saved = save_settings(
+                        {
+                            "bump_account_concurrency": {
+                                "account_fp": str(account_fp or "").strip(),
+                                "min_limit": min(MAX_ACCOUNT_CONCURRENCY, locked_count + 1),
+                                "mode": "at_least",
+                            }
+                        },
+                        expected_auth_sig=expected_auth_sig,
                     )
-                    _write_lock_metadata(candidate_fd, meta)
-                    handle = {
-                        "fd": candidate_fd,
-                        "slot_idx": candidate_idx,
-                        "path": candidate_path,
-                        "account_fp": key,
-                        "raw_account_fp": str(account_fp or "").strip(),
-                        "bypass": bool(bypass),
-                    }
-                    candidate_fd = None  # Ownership transferred to caller
-                    return handle, locked_count, eff_limit
-                return (
-                    {
-                        "fd": None,
-                        "slot_idx": -1,
-                        "path": None,
-                        "account_fp": key,
-                        "raw_account_fp": str(account_fp or "").strip(),
-                        "bypass": True,
-                    },
-                    locked_count,
-                    eff_limit,
+                    eff_limit = get_account_concurrency_limit(saved, account_fp)
+                except AuthSwitchedError:
+                    return None, locked_count, eff_limit, "auth_switched"
+                except (LockBusyError, OSError, ValueError) as bump_err:
+                    print(
+                        f"[model-council] warning: atomic bump_and_start failed ({redact(str(bump_err))})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return None, locked_count, eff_limit, "settings_error"
+
+            can_enter = is_bump or is_bypass or (locked_count < eff_limit)
+            if can_enter:
+                meta = (
+                    f"pid={os.getpid()} ts={int(time.time())} "
+                    f"dispatch_id={dispatch_id or 'turn'} account_fp={key} "
+                    f"slot={candidate_idx} bypass={int(is_bypass)} bumped={int(is_bump)}\n"
                 )
-            return None, locked_count, eff_limit
+                _write_lock_metadata(candidate_fd, meta)
+                handle = {
+                    "fd": candidate_fd,
+                    "slot_idx": candidate_idx,
+                    "path": candidate_path,
+                    "account_fp": key,
+                    "raw_account_fp": str(account_fp or "").strip(),
+                    "bypass": is_bypass,
+                    "bumped": is_bump,
+                }
+                candidate_fd = None  # Ownership transferred to caller
+                return handle, locked_count, eff_limit, ""
+            return None, locked_count, eff_limit, "full"
         finally:
             if candidate_fd is not None:
                 _release_os_lock(candidate_fd)
@@ -1046,12 +1089,14 @@ def _recovery_snapshot_path(dispatch_id: str) -> Path:
     return active_dir / f"recover-{safe_did or 'none'}.json"
 
 
-def _write_interrupted_recovery_snapshot(dispatch_id: str, record: dict[str, Any]) -> Path | None:
+def _write_interrupted_recovery_snapshot(
+    dispatch_id: str, record: dict[str, Any], *, detached: bool = False
+) -> Path | None:
     if not dispatch_id:
         return None
     snap_path = _recovery_snapshot_path(dispatch_id)
     clean_rec = _sanitize_record(record, time.time())
-    wrapper = {"pid": os.getpid(), "ts": clean_rec["ts"], "record": clean_rec}
+    wrapper = {"pid": 0 if detached else os.getpid(), "ts": clean_rec["ts"], "record": clean_rec}
     with contextlib.suppress(OSError):
         _atomic_write_bytes(
             snap_path,
@@ -1062,7 +1107,12 @@ def _write_interrupted_recovery_snapshot(dispatch_id: str, record: dict[str, Any
     return None
 
 
-def _collect_dead_recovery_snapshots_locked() -> list[tuple[Path, str, dict[str, Any]]]:
+def _collect_dead_recovery_snapshots_locked(
+    reclaim_conv_id: str = "",
+    exclude_dispatch_id: str = "",
+    *,
+    reclaim_lock_held: bool = False,
+) -> list[tuple[Path, str, dict[str, Any]]]:
     active_dir = DATA_DIR / "active"
     if not active_dir.is_dir():
         return []
@@ -1076,13 +1126,25 @@ def _collect_dead_recovery_snapshots_locked() -> list[tuple[Path, str, dict[str,
                 raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
                 if not isinstance(raw, dict):
                     continue
-                r_pid = int(raw.get("pid") or 0)
-                if r_pid > 0 and (r_pid == my_pid or is_pid_alive(r_pid)):
-                    continue
                 rec = raw.get("record")
                 if not isinstance(rec, dict) or not rec.get("session_id"):
-                    with contextlib.suppress(OSError):
-                        p.unlink(missing_ok=True)
+                    r_pid_bad = int(raw.get("pid") or 0)
+                    if r_pid_bad <= 0 or (r_pid_bad != my_pid and not is_pid_alive(r_pid_bad)):
+                        with contextlib.suppress(OSError):
+                            p.unlink(missing_ok=True)
+                    continue
+                r_pid = int(raw.get("pid") or 0)
+                r_did = str(rec.get("dispatch_id") or "").strip()
+                r_conv = str(rec.get("agy_conversation_id") or "").strip()
+                # When caller already holds serial_dispatch_lock for this conversation scope (or unscoped
+                # global dispatch.lock when reclaim_conv_id == ""), any earlier recovery snapshot in the
+                # same scope MUST belong to a finished predecessor — reclaim even if PID is an unreaped zombie!
+                same_conv_predecessor = bool(
+                    reclaim_lock_held
+                    and r_conv == reclaim_conv_id
+                    and (not exclude_dispatch_id or r_did != exclude_dispatch_id)
+                )
+                if not same_conv_predecessor and r_pid > 0 and (r_pid == my_pid or is_pid_alive(r_pid)):
                     continue
                 clean_rec = _sanitize_record(rec, time.time())
                 out.append((p, json.dumps(clean_rec, ensure_ascii=False), clean_rec))
@@ -1091,9 +1153,19 @@ def _collect_dead_recovery_snapshots_locked() -> list[tuple[Path, str, dict[str,
     return out
 
 
-def _read_history_records_locked(now_ts: float | None = None) -> tuple[list[str], list[dict[str, Any]]]:
+def _read_history_records_locked(
+    now_ts: float | None = None,
+    *,
+    reclaim_conv_id: str = "",
+    exclude_dispatch_id: str = "",
+    reclaim_lock_held: bool = False,
+) -> tuple[list[str], list[dict[str, Any]]]:
     ref_ts = now_ts if now_ts is not None else time.time()
-    recovered = _collect_dead_recovery_snapshots_locked()
+    recovered = _collect_dead_recovery_snapshots_locked(
+        reclaim_conv_id=reclaim_conv_id,
+        exclude_dispatch_id=exclude_dispatch_id,
+        reclaim_lock_held=reclaim_lock_held,
+    )
     if not HISTORY_FILE.exists() and not recovered:
         return [], []
     raw_text = ""
@@ -1407,6 +1479,62 @@ def bypass_request_file_for_dispatch(dispatch_id: str) -> Path:
     return active_dir / f"bypass-{safe_did or 'none'}.req"
 
 
+def claim_queue_action_request(
+    dispatch_id: str,
+    expected_account_fp: str,
+    *,
+    discard_on_switch: bool = False,
+) -> tuple[str | None, str]:
+    """Atomically claim and validate `.data/active/bypass-<did>.req` (v2 JSON or legacy numeric marker).
+    Returns `(action_or_None, note)`. Corrupt JSON or mismatched account/dispatch_id is rejected and discarded.
+    """
+    req_path = bypass_request_file_for_dispatch(dispatch_id)
+    if not req_path.exists():
+        return None, ""
+    safe_did = re.sub(r"[^a-zA-Z0-9_-]", "", str(dispatch_id or ""))[:32] or "none"
+    claim_path = req_path.parent / f".claim-{safe_did}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+    try:
+        os.replace(req_path, claim_path)
+    except OSError:
+        return None, ""
+    try:
+        raw = claim_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None, ""
+    finally:
+        with contextlib.suppress(OSError):
+            claim_path.unlink(missing_ok=True)
+
+    if not raw:
+        return None, "empty_request"
+    # Legacy plain-text numeric timestamp marker (v4.7.0) — strictly digits only, discarded on account switch
+    if re.fullmatch(r"\d{1,20}", raw):
+        if discard_on_switch:
+            return None, "legacy_discarded_on_switch"
+        return "bypass_once", "legacy"
+
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None, "invalid_json"
+    if not isinstance(obj, dict):
+        return None, "invalid_payload"
+    act = str(obj.get("action") or "").strip()
+    req_did = str(obj.get("dispatch_id") or "").strip()
+    req_fp = str(obj.get("account_fp") or "").strip()
+    if act not in ("bump_and_start", "bypass_once"):
+        return None, "unknown_action"
+    if req_did != str(dispatch_id or "").strip():
+        return None, "dispatch_mismatch"
+    if discard_on_switch:
+        return None, "discarded_on_switch"
+    if expected_account_fp and req_fp != str(expected_account_fp or "").strip():
+        return None, "account_mismatch"
+    if not req_fp:
+        return None, "missing_account_fp"
+    return act, ""
+
+
 def gc_stale_runtime_files_opportunistic(now_ts: float | None = None) -> None:
     """Safe, lock-order-clean GC of orphaned .tmp files (>1h), cancel markers (>1h), and dead turn-*.json (>60s).
     MUST be called outside `history_file_lock`; never unlinks `.lock` files or overwrites lock metadata.
@@ -1442,7 +1570,9 @@ def gc_stale_runtime_files_opportunistic(now_ts: float | None = None) -> None:
                     if ref_ts - p.stat().st_mtime > 3600:
                         p.unlink(missing_ok=True)
                 continue
-            if p.name.startswith((".active-", ".cleanup-mk-", ".recover-")) and p.name.endswith(".tmp"):
+            if p.name.startswith((".active-", ".cleanup-mk-", ".recover-", ".bypass-", ".claim-")) and (
+                p.name.endswith(".tmp") or p.name.startswith(".claim-")
+            ):
                 with contextlib.suppress(OSError):
                     if ref_ts - p.stat().st_mtime > 3600:
                         p.unlink(missing_ok=True)
@@ -1650,6 +1780,23 @@ def read_live_active_turn(agy_conv_id: str | None = None) -> dict[str, Any] | No
         return legacy
     all_live = list_all_live_active_turns()
     return all_live[0] if all_live else None
+
+
+def find_live_active_turn_by_dispatch_id(
+    dispatch_id: str, agy_conv_id: str | None = None
+) -> dict[str, Any] | None:
+    target = str(dispatch_id or "").strip()
+    if not target:
+        return read_live_active_turn(agy_conv_id=agy_conv_id)
+    if agy_conv_id:
+        scoped = read_live_active_turn(agy_conv_id=agy_conv_id)
+        if scoped and str(scoped.get("dispatch_id") or "").strip() == target:
+            return scoped
+        return None
+    for item in list_all_live_active_turns():
+        if str(item.get("dispatch_id") or "").strip() == target:
+            return item
+    return None
 
 
 def detect_caller_gemini_model(
@@ -2177,7 +2324,12 @@ class AppServerClient:
                 )
             if line == "":
                 continue
-            msg = json.loads(line)
+            try:
+                msg = json.loads(line)
+            except ValueError as json_exc:
+                raise RuntimeError(
+                    f"codex app-server emitted malformed JSON during {method}: {json_exc}; {self.stderr_summary()}"
+                ) from json_exc
             if not isinstance(msg, dict):
                 continue
             if "method" in msg and "id" in msg:
@@ -2397,7 +2549,16 @@ class AppServerClient:
                 if on_idle_flush is not None:
                     on_idle_flush()
                 continue
-            msg = json.loads(line)
+            try:
+                msg = json.loads(line)
+            except ValueError as json_exc:
+                finals, partials = build_outputs()
+                return (
+                    "error",
+                    f"codex app-server emitted malformed JSON mid-turn: {json_exc} ({self.stderr_summary()})",
+                    finals,
+                    partials,
+                )
             if not isinstance(msg, dict):
                 continue
             if "method" in msg and "id" in msg:
@@ -3287,6 +3448,132 @@ def default_phase_for_mode(mode_label: str, sandbox: str = "read-only") -> str:
     return phase_map.get(mode_label, "协同研讨")
 
 
+def _record_has_trusted_workdir(obj: dict[str, Any]) -> bool:
+    if not obj.get("workdir") or str(obj.get("mode") or "") == "conclude":
+        return False
+    if obj.get("workdir_verified") is False:
+        return False
+    if str(obj.get("status") or "ok") == "ok":
+        return True
+    src = str(obj.get("workdir_source") or "").strip()
+    if src in ("explicit", "thread", "history", "initial"):
+        return True
+    if obj.get("workdir_verified") is True:
+        # Legacy pre-v4.7.1 failed resume records may have falsely marked process cwd as workdir_verified=True
+        spec = obj.get("retry_spec") if isinstance(obj.get("retry_spec"), dict) else {}
+        if str(obj.get("mode") or "") == "resume" or spec.get("resume_session_id"):
+            return False
+        return True
+    return False
+
+
+_PRETURN_SAFE_ERROR_HINTS = (
+    "app-server start failed",
+    "pre-flight rpc failed",
+    "thread/read failed",
+    "thread/resume failed",
+    "thread/start failed",
+    "thread/fork failed",
+    "account concurrency",
+)
+
+
+_UNCERTAIN_START_ERROR_HINTS = (
+    "missing_turn_id_in_start_response",
+    "write_turn_unconfirmed_outcome",
+)
+
+
+def _record_has_write_retry_risk(rec: dict[str, Any]) -> bool:
+    if str(rec.get("sandbox") or "read-only") == "read-only":
+        return False
+    if rec.get("write_retry_risk") is True or rec.get("turn_started") is True or rec.get("start_uncertain") is True:
+        return True
+    err_low = str(rec.get("error") or "").lower()
+    if any(h in err_low for h in _UNCERTAIN_START_ERROR_HINTS):
+        return True
+    # Conservative fallback for legacy records without explicit `start_uncertain` / `write_retry_risk`
+    if "start_uncertain" not in rec and "write_retry_risk" not in rec:
+        st = str(rec.get("status") or "")
+        if st == "quota_exhausted":
+            return False
+        if any(h in err_low for h in _PRETURN_SAFE_ERROR_HINTS):
+            return False
+        sid = str(rec.get("session_id") or "").strip()
+        if UUID_LIKE_RE.match(sid) and st in ("timeout", "error", "interrupted"):
+            return True
+    return False
+
+
+def _record_has_own_write_activity(rec: dict[str, Any]) -> bool:
+    """True if this specific turn may have actually executed workspace edits (not merely inherited risk on a pre-flight fail)."""
+    if str(rec.get("sandbox") or "read-only") == "read-only":
+        return False
+    if str(rec.get("status") or "") == "ok":
+        return True
+    if rec.get("turn_started") is True or rec.get("start_uncertain") is True:
+        return True
+    err_low = str(rec.get("error") or "").lower()
+    if any(h in err_low for h in _UNCERTAIN_START_ERROR_HINTS):
+        return True
+    if "start_uncertain" not in rec and "write_retry_risk" not in rec:
+        return _record_has_write_retry_risk(rec)
+    return False
+
+
+def _record_chain_has_write_retry_risk(
+    records: list[dict[str, Any]],
+    rec: dict[str, Any],
+    *,
+    target_root: str = "",
+    expected_conv: str = "",
+) -> bool:
+    """Resolve write retry risk including legacy retry chains via `retried_from_dispatch_id` (cycle & scope guarded)."""
+    if str(rec.get("sandbox") or "read-only") == "read-only":
+        return False
+    if _record_has_write_retry_risk(rec):
+        return True
+    root_id = target_root or _resolve_root_for_record(records, rec)
+    rec_conv = expected_conv or str(rec.get("agy_conversation_id") or "").strip()
+    by_did: dict[str, dict[str, Any]] = {}
+    for item in records:
+        did_k = str(item.get("dispatch_id") or "").strip()
+        if did_k:
+            by_did[did_k] = item
+    visited: set[str] = set()
+    cur_did = str(rec.get("dispatch_id") or "").strip()
+    if cur_did:
+        visited.add(cur_did)
+    cur = rec
+    while True:
+        parent_did = str(cur.get("retried_from_dispatch_id") or "").strip()
+        if not parent_did:
+            return False
+        cur_is_legacy = "write_retry_risk" not in cur
+        if parent_did in visited:
+            return cur_is_legacy
+        visited.add(parent_did)
+        parent = by_did.get(parent_did)
+        if parent is None:
+            return cur_is_legacy
+        p_conv = str(parent.get("agy_conversation_id") or "").strip()
+        if rec_conv and p_conv and p_conv != rec_conv:
+            return cur_is_legacy
+        if _resolve_root_for_record(records, parent) != root_id:
+            return cur_is_legacy
+        if _record_has_write_retry_risk(parent):
+            return True
+        cur = parent
+
+
+def _record_may_have_started(rec: dict[str, Any]) -> bool:
+    return bool(
+        rec.get("turn_started") is True
+        or rec.get("start_uncertain") is True
+        or _record_has_write_retry_risk(rec)
+    )
+
+
 def _analyze_session_ancestry_from_records(
     all_records: list[dict[str, Any]],
     session_id: str,
@@ -3354,12 +3641,7 @@ def _analyze_session_ancestry_from_records(
             for k in ("model", "effort", "sandbox", "caller_model", "caller_effort"):
                 if k not in found and obj.get(k) and mode != "conclude":
                     found[k] = obj[k]
-            if (
-                "workdir" not in found
-                and obj.get("workdir")
-                and mode != "conclude"
-                and (str(obj.get("status") or "ok") == "ok" or obj.get("workdir_verified") is True)
-            ):
+            if "workdir" not in found and _record_has_trusted_workdir(obj):
                 found["workdir"] = obj["workdir"]
             if "account_fp" not in found and obj.get("account_fp") and mode != "conclude":
                 found["account_fp"] = str(obj.get("account_fp") or "")
@@ -3747,6 +4029,7 @@ def _build_retry_spec(
     review_target: dict[str, Any] | None,
     resume_session_id: str | None,
     base_prompt_for_retry: str | None = None,
+    explicit_cd_flag: bool | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {}
     if getattr(args, "model", None):
@@ -3777,9 +4060,103 @@ def _build_retry_spec(
         spec["keep_notify"] = True
     if resume_session_id:
         spec["resume_session_id"] = resume_session_id
+    eff_explicit_cd = bool(getattr(args, "cd", None)) if explicit_cd_flag is None else bool(explicit_cd_flag)
+    if eff_explicit_cd:
+        spec["explicit_cd"] = True
     if base_prompt_for_retry and base_prompt_for_retry.strip() and base_prompt_for_retry.strip() != (prompt_text or "").strip():
         spec["base_prompt"] = redact(base_prompt_for_retry.strip())
     return spec
+
+
+def _validate_retry_target_locked(
+    records: list[dict[str, Any]],
+    target_did: str,
+    expected_conv: str = "",
+    *,
+    force: bool = False,
+    allow_write_retry: bool = False,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any]]:
+    """Validate retry target under history_file_lock (used pre-lock in cmd_retry & post-lock in dispatch_turn)."""
+    target_idx = -1
+    target_rec: dict[str, Any] | None = None
+    for idx, rec in enumerate(records):
+        if str(rec.get("dispatch_id") or "").strip() == target_did:
+            target_idx = idx
+            target_rec = rec
+            break
+
+    if target_rec is None:
+        return None, "not_found", {}
+
+    orig_mode = str(target_rec.get("mode") or "discuss")
+    orig_status = str(target_rec.get("status") or "ok")
+    if orig_mode in ("conclude", "lifecycle") or orig_status == "ok":
+        return None, "not_retryable", {"mode": orig_mode, "status": orig_status}
+
+    rec_conv = str(target_rec.get("agy_conversation_id") or "").strip()
+    if expected_conv and rec_conv != expected_conv:
+        return None, "cross_conversation", {"rec_conv": rec_conv}
+
+    target_root = _resolve_root_for_record(records, target_rec)
+    rec_sandbox = str(target_rec.get("sandbox") or "read-only")
+    target_write_risk = _record_chain_has_write_retry_risk(
+        records, target_rec, target_root=target_root, expected_conv=rec_conv
+    )
+    later_write_risk_did = ""
+    later_ok_write_did = ""
+
+    for later in records[target_idx + 1 :]:
+        l_mode = str(later.get("mode") or "")
+        if l_mode in ("conclude", "lifecycle"):
+            continue
+        l_conv = str(later.get("agy_conversation_id") or "").strip()
+        if rec_conv and l_conv and l_conv != rec_conv:
+            continue
+        if _resolve_root_for_record(records, later) != target_root:
+            continue
+        l_sandbox = str(later.get("sandbox") or "read-only")
+        if str(later.get("status") or "") == "ok":
+            if not force:
+                return (
+                    None,
+                    "already_superseded",
+                    {
+                        "superseded_by_dispatch_id": str(later.get("dispatch_id") or ""),
+                        "superseded_session_id": str(later.get("session_id") or ""),
+                    },
+                )
+            if l_sandbox != "read-only":
+                later_ok_write_did = str(later.get("dispatch_id") or "")
+        elif (rec_sandbox != "read-only" or l_sandbox != "read-only") and _record_has_own_write_activity(later):
+            later_write_risk_did = str(later.get("dispatch_id") or "")
+
+    if later_write_risk_did and not force:
+        return (
+            None,
+            "superseded_by_write_risk",
+            {"later_dispatch_id": later_write_risk_did},
+        )
+
+    eff_write_risk = bool(
+        target_write_risk or bool(later_write_risk_did) or bool(later_ok_write_did)
+    )
+    if eff_write_risk and not allow_write_retry:
+        return (
+            None,
+            "write_retry_confirm_required",
+            {"later_dispatch_id": later_write_risk_did or later_ok_write_did},
+        )
+
+    return (
+        target_rec,
+        "ok",
+        {
+            "target_idx": target_idx,
+            "target_root": target_root,
+            "rec_conv": rec_conv,
+            "has_write_risk": eff_write_risk,
+        },
+    )
 
 
 def dispatch_turn(
@@ -3798,12 +4175,18 @@ def dispatch_turn(
     allow_model_fallback: bool = False,
     retry_fallback_fresh_thread: bool = False,
     explicit_conversation_id: str | None = None,
+    inherited_write_retry_risk: bool = False,
+    retry_force: bool = False,
+    retry_allow_write: bool = False,
+    explicit_cd_flag: bool | None = None,
 ) -> int:
     if getattr(args, "with_mcp", False) and getattr(args, "with_docs_mcp", False):
         print("[model-council] --with-mcp and --with-docs-mcp are mutually exclusive", file=sys.stderr)
         return EXIT_USAGE
     explicit_cd = getattr(args, "cd", None)
+    user_explicit_cd = bool(explicit_cd) if explicit_cd_flag is None else bool(explicit_cd_flag)
     workdir = resolve_workdir(explicit_cd, mode_label)
+    workdir_source = "explicit" if user_explicit_cd else ("initial" if not resume_session_id else "")
     if not resume_session_id:
         if sandbox == "read-only" and not workdir.is_dir():
             print(f"[model-council] directory does not exist: {workdir}", file=sys.stderr)
@@ -3828,6 +4211,7 @@ def dispatch_turn(
         review_target=review_target,
         resume_session_id=resume_session_id,
         base_prompt_for_retry=base_prompt_for_retry,
+        explicit_cd_flag=user_explicit_cd,
     )
     allow_untracked_resume = bool(getattr(args, "allow_untracked_resume", False))
     if resume_session_id and allow_untracked_resume and getattr(args, "ephemeral", False):
@@ -3942,6 +4326,8 @@ def dispatch_turn(
                 "mode": mode_label,
                 "phase": phase,
                 "state": "starting",
+                "slot_acquired": False,
+                "queue_protocol": 2,
                 "activity": "正在连接官方 Codex App-Server…",
                 "session_id": resume_session_id or "",
                 "root_session_id": str(inherit_root_session_id or meta_obj.get("root_session_id") or resume_session_id or ""),
@@ -3968,48 +4354,111 @@ def dispatch_turn(
             }
             return resolved_title, h_wdir, payload_obj
 
-        if resume_session_id:
+        if resume_session_id or retried_from_dispatch_id:
             _maybe_migrate_legacy_data_once()
             with history_file_lock(timeout_sec=min(10.0, max(1.0, float(args.lock_timeout)))):
-                _, locked_records = _read_history_records_locked()
-                prev_meta = _analyze_session_ancestry_from_records(locked_records, resume_session_id)
-                locked_prev_conv = str(prev_meta.get("agy_conversation_id") or "").strip()
-                locked_live_conflict = _find_conflicting_live_owner(
-                    resume_session_id, str(prev_meta.get("root_session_id") or "")
+                _, locked_records = _read_history_records_locked(
+                    reclaim_conv_id=agy_conv_id,
+                    exclude_dispatch_id=dispatch_id,
+                    reclaim_lock_held=True,
                 )
-                if (
-                    prev_meta.get("agy_conversation_id_ambiguous")
-                    or locked_live_conflict
-                    or (raw_env_conv_id and locked_prev_conv and raw_env_conv_id != locked_prev_conv)
-                ):
-                    print(
-                        f"[model-council] session {resume_session_id} belongs to another Antigravity conversation; "
-                        "start a fresh council session in this conversation.",
-                        file=sys.stderr,
+                if retried_from_dispatch_id:
+                    _, v_code, v_info = _validate_retry_target_locked(
+                        locked_records,
+                        retried_from_dispatch_id,
+                        expected_conv=raw_env_conv_id,
+                        force=retry_force,
+                        allow_write_retry=retry_allow_write,
                     )
-                    return EXIT_USAGE
-                if (
-                    raw_env_conv_id
-                    and not allow_untracked_resume
-                    and (not prev_meta.get("exists") or not locked_prev_conv)
-                ):
-                    print(
-                        f"[model-council] session {resume_session_id} is untracked or unowned in local history for "
-                        f"conversation {raw_env_conv_id}; start a fresh council session or pass --allow-untracked-resume.",
-                        file=sys.stderr,
+                    if v_code != "ok":
+                        if v_code == "already_superseded":
+                            sup_did = str(v_info.get("superseded_by_dispatch_id") or "")
+                            print("[model-council] mode=retry status=already_superseded")
+                            if sup_did:
+                                print(f"superseded_by_dispatch_id: {sup_did}")
+                                print(
+                                    f'show_hint: "{sys.executable}" "{Path(__file__).resolve()}" show --dispatch-id {sup_did}'
+                                )
+                            print(
+                                f"[model-council] dispatch_id={retried_from_dispatch_id} was already superseded by "
+                                f"completed turn {sup_did}; pass --force to override.",
+                                file=sys.stderr,
+                            )
+                        elif v_code == "superseded_by_write_risk":
+                            later_did = str(v_info.get("later_dispatch_id") or "")
+                            print(
+                                f"[model-council] status=write_retry_confirm_required: a later retry ({later_did}) "
+                                f"already started or risked workspace edits; retry {later_did} with --allow-write-retry instead.",
+                                file=sys.stderr,
+                            )
+                        elif v_code == "write_retry_confirm_required":
+                            print(
+                                f"[model-council] status=write_retry_confirm_required: dispatch_id={retried_from_dispatch_id} "
+                                "requires --allow-write-retry after inspecting workspace state.",
+                                file=sys.stderr,
+                            )
+                        elif v_code == "not_found":
+                            print(
+                                f"[model-council] refused retry: source dispatch_id={retried_from_dispatch_id} "
+                                "no longer exists in local history.",
+                                file=sys.stderr,
+                            )
+                        else:
+                            print(
+                                f"[model-council] refused retry for dispatch_id={retried_from_dispatch_id} ({v_code}).",
+                                file=sys.stderr,
+                            )
+                        return EXIT_USAGE
+                    if v_info.get("has_write_risk"):
+                        inherited_write_retry_risk = True
+
+                if resume_session_id:
+                    prev_meta = _analyze_session_ancestry_from_records(locked_records, resume_session_id)
+                    locked_prev_conv = str(prev_meta.get("agy_conversation_id") or "").strip()
+                    locked_live_conflict = _find_conflicting_live_owner(
+                        resume_session_id, str(prev_meta.get("root_session_id") or "")
                     )
-                    return EXIT_USAGE
-                title, hist_workdir, active_payload = _build_initial_active_payload(prev_meta)
-                if not args.ephemeral:
-                    try:
-                        write_active_turn(active_payload, strict=True)
-                    except OSError as claim_err:
+                    if (
+                        prev_meta.get("agy_conversation_id_ambiguous")
+                        or locked_live_conflict
+                        or (raw_env_conv_id and locked_prev_conv and raw_env_conv_id != locked_prev_conv)
+                    ):
                         print(
-                            f"[model-council] failed to persist active session claim for {resume_session_id}: "
-                            f"{redact(str(claim_err))}",
+                            f"[model-council] session {resume_session_id} belongs to another Antigravity conversation; "
+                            "start a fresh council session in this conversation.",
                             file=sys.stderr,
                         )
-                        return EXIT_ERROR
+                        return EXIT_USAGE
+                    if (
+                        raw_env_conv_id
+                        and not allow_untracked_resume
+                        and (not prev_meta.get("exists") or not locked_prev_conv)
+                    ):
+                        print(
+                            f"[model-council] session {resume_session_id} is untracked or unowned in local history for "
+                            f"conversation {raw_env_conv_id}; start a fresh council session or pass --allow-untracked-resume.",
+                            file=sys.stderr,
+                        )
+                        return EXIT_USAGE
+                    title, hist_workdir, active_payload = _build_initial_active_payload(prev_meta)
+                    if not workdir_source and hist_workdir is not None:
+                        workdir = hist_workdir
+                        workdir_source = "history"
+                    if not args.ephemeral:
+                        try:
+                            write_active_turn(active_payload, strict=True)
+                        except OSError as claim_err:
+                            print(
+                                f"[model-council] failed to persist active session claim for {resume_session_id}: "
+                                f"{redact(str(claim_err))}",
+                                file=sys.stderr,
+                            )
+                            return EXIT_ERROR
+                else:
+                    prev_meta = {}
+                    title, hist_workdir, active_payload = _build_initial_active_payload(prev_meta)
+                    if not args.ephemeral:
+                        write_active_turn(active_payload)
         else:
             prev_meta = {}
             title, hist_workdir, active_payload = _build_initial_active_payload(prev_meta)
@@ -4113,20 +4562,29 @@ def dispatch_turn(
                 extra["retry_spec"] = retry_spec
             return extra
 
+        def _current_verified_workdir() -> tuple[str, bool, str]:
+            if workdir_source in ("explicit", "thread", "history", "initial"):
+                return str(workdir), True, workdir_source
+            if not resume_session_id:
+                return str(workdir), True, "initial"
+            if explicit_cd:
+                return str(workdir), True, "explicit"
+            if hist_workdir is not None:
+                return str(hist_workdir), True, "history"
+            return "", False, ""
+
         def _record_preturn_failure(
             err_msg: str,
             status_override: str = "error",
             snap_obj: dict[str, Any] | None = None,
             model_name: str = "",
             eff_name: str = "",
+            reason_tag: str = "",
         ) -> tuple[str, str, bool]:
             fail_sid = resume_session_id or f"failed-{int(time.time() * 1000)}"
             fail_root = str(inherit_root_session_id or prev_meta.get("root_session_id") or fail_sid)
-            verified_wd = (
-                str(workdir)
-                if (not resume_session_id or explicit_cd)
-                else (str(hist_workdir) if hist_workdir else str(workdir))
-            )
+            verified_wd, wd_ok, wd_src = _current_verified_workdir()
+            pre_write_risk = bool(inherited_write_retry_risk)
             saved = False
             if not args.ephemeral:
                 rec_obj: dict[str, Any] = {
@@ -4135,6 +4593,8 @@ def dispatch_turn(
                     "phase": phase,
                     "status": status_override,
                     "turn_started": False,
+                    "start_uncertain": False,
+                    "write_retry_risk": pre_write_risk,
                     "session_id": fail_sid,
                     "root_session_id": fail_root,
                     "parent_session_id": None,
@@ -4142,7 +4602,8 @@ def dispatch_turn(
                     "title": title,
                     "title_explicit": bool(explicit_title),
                     "workdir": verified_wd,
-                    "workdir_verified": bool(verified_wd),
+                    "workdir_verified": wd_ok,
+                    "workdir_source": wd_src,
                     "caller_model": caller_model,
                     "caller_effort": caller_effort,
                     "model": model_name or prelim_model,
@@ -4159,16 +4620,20 @@ def dispatch_turn(
                     "response": "",
                     "error": redact(err_msg),
                 }
+                if reason_tag:
+                    rec_obj["reason"] = reason_tag
                 rec_obj.update(_extra_retry_fields())
                 saved = append_history_record(rec_obj)
             print(f"[model-council] mode={mode_label} status={status_override} elapsed={time.monotonic() - t0:.1f}s")
+            if reason_tag:
+                print(f"reason: {reason_tag}")
             print(f"session_id: {fail_sid}")
             print(f"root_session_id: {fail_root}")
             print(f"dispatch_id: {dispatch_id}")
             if not args.ephemeral:
                 print(f"history_saved: {str(saved).lower()}")
                 if saved:
-                    print(f"retry_hint: {format_retry_hint(dispatch_id)}")
+                    print(f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=pre_write_risk)}")
             print(f"error: {redact(err_msg)}")
             return fail_sid, fail_root, saved
 
@@ -4252,17 +4717,15 @@ def dispatch_turn(
                         root_sid = str(inherit_root_session_id or prev_meta.get("root_session_id") or blocked_sid)
                         q_hist_saved = False
                         if not args.ephemeral and not skip_preflight_quota_history:
-                            verified_wd = (
-                                str(workdir)
-                                if (not resume_session_id or explicit_cd)
-                                else (str(hist_workdir) if hist_workdir else "")
-                            )
+                            verified_wd, wd_ok, wd_src = _current_verified_workdir()
                             q_rec: dict[str, Any] = {
                                 "dispatch_id": dispatch_id,
                                 "mode": mode_label,
                                 "phase": phase,
                                 "status": "quota_exhausted",
                                 "turn_started": False,
+                                "start_uncertain": False,
+                                "write_retry_risk": bool(inherited_write_retry_risk),
                                 "session_id": blocked_sid,
                                 "root_session_id": root_sid,
                                 "parent_session_id": None,
@@ -4270,7 +4733,8 @@ def dispatch_turn(
                                 "title": title,
                                 "title_explicit": bool(explicit_title),
                                 "workdir": verified_wd,
-                                "workdir_verified": bool(verified_wd),
+                                "workdir_verified": wd_ok,
+                                "workdir_source": wd_src,
                                 "caller_model": caller_model,
                                 "caller_effort": caller_effort,
                                 "model": model,
@@ -4296,6 +4760,7 @@ def dispatch_turn(
                             dispatch_id=dispatch_id,
                             root_session_id=root_sid,
                             history_saved=q_hist_saved if not args.ephemeral else None,
+                            allow_write_retry=bool(inherited_write_retry_risk),
                         )
                         return EXIT_QUOTA_EXHAUSTED
 
@@ -4304,10 +4769,16 @@ def dispatch_turn(
                     acct_disp = str(pre_snap.get("account_label") or (f"#{acct_fp}" if acct_fp else "当前账号"))
 
                     if slot_handle is not None and slot_handle.get("account_fp") == acct_key:
+                        if not args.ephemeral:
+                            active_payload["slot_acquired"] = True
+                            write_active_turn(active_payload)
                         break
                     if slot_handle is not None:
                         release_account_slot(slot_handle)
                         slot_handle = None
+                        if not args.ephemeral:
+                            active_payload["slot_acquired"] = False
+                            write_active_turn(active_payload)
                         account_switch_retries += 1
                         if account_switch_retries > 5:
                             _record_preturn_failure(
@@ -4319,19 +4790,40 @@ def dispatch_turn(
                             )
                             return EXIT_ERROR
 
-                    eff_limit = get_account_concurrency_limit(turn_settings, acct_fp)
-                    bypass_path = None if args.ephemeral else bypass_request_file_for_dispatch(dispatch_id)
                     cancel_q_path = None if args.ephemeral else cancel_request_file_for_dispatch(dispatch_id)
-                    bypass_now = False
-                    if bypass_path is not None and bypass_path.exists():
-                        with contextlib.suppress(OSError):
-                            bypass_path.unlink(missing_ok=True)
-                        bypass_now = True
+                    init_req_action: str | None = None
+                    if not args.ephemeral:
+                        init_req_action, _ = claim_queue_action_request(dispatch_id, acct_fp)
 
-                    slot_handle, busy_count, eff_limit = try_acquire_account_slot(
-                        acct_fp, eff_limit, dispatch_id, bypass=bypass_now
+                    slot_handle, busy_count, eff_limit, slot_reason = try_acquire_account_slot(
+                        acct_fp,
+                        dispatch_id,
+                        action=init_req_action,
+                        expected_auth_sig=post_init_auth_sig,
                     )
+                    if slot_handle is None and slot_reason == "auth_switched":
+                        _turn_client_stack.close()
+                        if not args.ephemeral:
+                            claim_queue_action_request(dispatch_id, acct_fp, discard_on_switch=True)
+                        account_switch_retries += 1
+                        if account_switch_retries > 5:
+                            _record_preturn_failure(
+                                "Codex account changed repeatedly while acquiring concurrency slot",
+                                status_override="error",
+                                snap_obj=pre_snap,
+                                model_name=model,
+                                eff_name=effective_effort,
+                            )
+                            return EXIT_ERROR
+                        continue
                     if slot_handle is not None:
+                        if queue_started_m is not None:
+                            queue_waited_sec = round(time.monotonic() - queue_started_m, 1)
+                        if not args.ephemeral:
+                            active_payload["slot_acquired"] = True
+                            if queue_started_m is not None:
+                                active_payload["started_at"] = time.time()
+                            write_active_turn(active_payload)
                         break
 
                     # Account concurrency slots are full: close idle app-server before entering queue wait
@@ -4349,12 +4841,18 @@ def dispatch_turn(
                             snap_obj=pre_snap,
                             model_name=model,
                             eff_name=effective_effort,
+                            reason_tag="queue_timeout",
                         )
                         return EXIT_LOCK_BUSY
 
-                    q_activity = f"账号 {acct_disp} 并发已满（{busy_count}/{eff_limit}），排队等待空槽位…"
+                    q_activity = (
+                        f"账号 {acct_disp} 已达物理并发上限（{busy_count}/{MAX_ACCOUNT_CONCURRENCY}），等待任一会话结束后自动启动…"
+                        if slot_reason == "ceiling_full"
+                        else f"账号 {acct_disp} 并发已满（{busy_count}/{eff_limit}），排队等待空槽位…"
+                    )
                     if not args.ephemeral:
                         active_payload["state"] = "queued"
+                        active_payload["slot_acquired"] = False
                         active_payload["activity"] = q_activity
                         active_payload["queue_account_fp"] = acct_fp
                         active_payload["queue_account_label"] = acct_disp
@@ -4371,6 +4869,7 @@ def dispatch_turn(
 
                     last_q_busy = busy_count
                     last_q_limit = eff_limit
+                    last_q_reason = slot_reason
                     next_q_hb = time.monotonic() + 15.0
                     reprobe_due_to_auth_switch = False
                     try:
@@ -4378,7 +4877,9 @@ def dispatch_turn(
                             if cancel_q_path is not None and cancel_q_path.exists():
                                 raise KeyboardInterrupt("cooperative_cancel_requested")
 
-                            if compute_codex_auth_sig() != sampled_auth_sig:
+                            if compute_codex_auth_sig() != post_init_auth_sig:
+                                if not args.ephemeral:
+                                    claim_queue_action_request(dispatch_id, acct_fp, discard_on_switch=True)
                                 reprobe_due_to_auth_switch = True
                                 print(
                                     f"[model-council] account switch detected while queued (dispatch_id={dispatch_id}); re-probing…",
@@ -4387,24 +4888,34 @@ def dispatch_turn(
                                 )
                                 break
 
-                            bypass_now = False
-                            if bypass_path is not None and bypass_path.exists():
-                                with contextlib.suppress(OSError):
-                                    bypass_path.unlink(missing_ok=True)
-                                bypass_now = True
+                            req_action: str | None = None
+                            if not args.ephemeral:
+                                req_action, _ = claim_queue_action_request(dispatch_id, acct_fp)
 
-                            fresh_settings = load_settings()
-                            eff_limit = get_account_concurrency_limit(fresh_settings, acct_fp)
-                            slot_handle, busy_count, eff_limit = try_acquire_account_slot(
-                                acct_fp, eff_limit, dispatch_id, bypass=bypass_now
+                            slot_handle, busy_count, eff_limit, slot_reason = try_acquire_account_slot(
+                                acct_fp,
+                                dispatch_id,
+                                action=req_action,
+                                expected_auth_sig=post_init_auth_sig,
                             )
+                            if slot_handle is None and slot_reason == "auth_switched":
+                                if not args.ephemeral:
+                                    claim_queue_action_request(dispatch_id, acct_fp, discard_on_switch=True)
+                                reprobe_due_to_auth_switch = True
+                                print(
+                                    f"[model-council] account switch detected at gate (dispatch_id={dispatch_id}); re-probing…",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
                             if slot_handle is not None:
                                 queue_waited_sec = round(time.monotonic() - queue_started_m, 1)
-                                start_msg = (
-                                    "已插队启动，正在重新连接官方 Codex App-Server…"
-                                    if bypass_now
-                                    else "已获取并发槽位，正在连接官方 Codex App-Server…"
-                                )
+                                if req_action == "bump_and_start":
+                                    start_msg = f"已将并发上限调高至 {eff_limit} 并立即启动，正在连接 Codex…"
+                                elif req_action == "bypass_once":
+                                    start_msg = "已插队启动，正在重新连接官方 Codex App-Server…"
+                                else:
+                                    start_msg = "已获取并发槽位，正在连接官方 Codex App-Server…"
                                 if not args.ephemeral:
                                     for qk in (
                                         "queue_account_fp",
@@ -4415,11 +4926,13 @@ def dispatch_turn(
                                     ):
                                         active_payload.pop(qk, None)
                                     active_payload["state"] = "starting"
+                                    active_payload["slot_acquired"] = True
+                                    active_payload["started_at"] = time.time()
                                     active_payload["activity"] = start_msg
                                     write_active_turn(active_payload)
                                 print(
                                     f"[model-council] dequeued dispatch_id={dispatch_id} waited={queue_waited_sec:.1f}s "
-                                    f"bypass={str(bypass_now).lower()}",
+                                    f"action={req_action or 'slot_free'}",
                                     file=sys.stderr,
                                     flush=True,
                                 )
@@ -4435,13 +4948,23 @@ def dispatch_turn(
                                     snap_obj=pre_snap,
                                     model_name=model,
                                     eff_name=effective_effort,
+                                    reason_tag="queue_timeout",
                                 )
                                 return EXIT_LOCK_BUSY
 
-                            if busy_count != last_q_busy or eff_limit != last_q_limit:
+                            if busy_count != last_q_busy or eff_limit != last_q_limit or slot_reason != last_q_reason:
                                 last_q_busy = busy_count
                                 last_q_limit = eff_limit
-                                q_activity = f"账号 {acct_disp} 并发已满（{busy_count}/{eff_limit}），排队等待空槽位…"
+                                last_q_reason = slot_reason
+                                if slot_reason == "ceiling_full":
+                                    q_activity = (
+                                        f"账号 {acct_disp} 已达物理并发上限（{busy_count}/{MAX_ACCOUNT_CONCURRENCY}），"
+                                        "等待任一会话结束后自动启动…"
+                                    )
+                                elif slot_reason == "settings_error":
+                                    q_activity = f"账号 {acct_disp} 调高并发上限时写入繁忙，请稍后重试（当前 {busy_count}/{eff_limit}）…"
+                                else:
+                                    q_activity = f"账号 {acct_disp} 并发已满（{busy_count}/{eff_limit}），排队等待空槽位…"
                                 if not args.ephemeral:
                                     active_payload["queue_active_count"] = busy_count
                                     active_payload["queue_limit"] = eff_limit
@@ -4477,11 +5000,12 @@ def dispatch_turn(
                         ):
                             active_payload.pop(qk, None)
                         active_payload["state"] = "starting"
+                        active_payload["slot_acquired"] = False
                         active_payload["activity"] = "检测到账号切换，正在重新校验并发槽位…"
                         write_active_turn(active_payload)
 
                 # Reset turn execution timer if we waited in queue so elapsed_sec reflects actual execution
-                if queue_waited_sec > 0:
+                if queue_waited_sec > 0 or queue_started_m is not None:
                     t0 = time.monotonic()
 
                 forked_from_parent = False
@@ -4514,10 +5038,13 @@ def dispatch_turn(
                         if not workdir.is_dir():
                             print(f"[model-council] directory does not exist: {workdir}", file=sys.stderr)
                             return EXIT_USAGE
+                        workdir_source = "explicit"
                     elif thread_workdir is not None:
                         workdir = thread_workdir
+                        workdir_source = "thread"
                     elif hist_workdir is not None:
                         workdir = hist_workdir
+                        workdir_source = "history"
                     elif sandbox != "read-only":
                         print(
                             f"[model-council] refused write-mode resume for {resume_session_id}: "
@@ -4697,20 +5224,24 @@ def dispatch_turn(
                                     q_root = str(inherit_root_session_id or prev_meta.get("root_session_id") or q_sid)
                                     q_saved = False
                                     if not args.ephemeral and not skip_preflight_quota_history:
+                                        v_wd2, wd_ok2, wd_src2 = _current_verified_workdir()
                                         q_rec2: dict[str, Any] = {
                                             "dispatch_id": dispatch_id,
                                             "mode": mode_label,
                                             "phase": phase,
                                             "status": "quota_exhausted",
                                             "turn_started": False,
+                                            "start_uncertain": False,
+                                            "write_retry_risk": bool(inherited_write_retry_risk),
                                             "session_id": q_sid,
                                             "root_session_id": q_root,
                                             "parent_session_id": None,
                                             "agy_conversation_id": agy_conv_id,
                                             "title": title,
                                             "title_explicit": bool(explicit_title),
-                                            "workdir": str(workdir),
-                                            "workdir_verified": True,
+                                            "workdir": v_wd2,
+                                            "workdir_verified": wd_ok2,
+                                            "workdir_source": wd_src2,
                                             "caller_model": caller_model,
                                             "caller_effort": caller_effort,
                                             "model": model,
@@ -4735,6 +5266,7 @@ def dispatch_turn(
                                         dispatch_id=dispatch_id,
                                         root_session_id=q_root,
                                         history_saved=q_saved if not args.ephemeral else None,
+                                        allow_write_retry=bool(inherited_write_retry_risk),
                                     )
                                     return EXIT_QUOTA_EXHAUSTED
                         print(f"[model-council] thread/start failed: {redact(err_msg)}", file=sys.stderr)
@@ -4761,19 +5293,87 @@ def dispatch_turn(
                 attempt1_partials: list[str] = []
                 turn_prompt_for_attempt = outbound_prompt_text
                 started_turn_id = ""
+                turn_start_uncertain = False
+                write_guard_snap: Path | None = None
 
                 try:
                     while attempts < 2:
                         attempts += 1
                         explicit_start_rejection = False
                         start_transport_uncertain = False
+                        input_prep_failed = False
                         started_turn_id = ""
                         outputs = []
                         latest_partial_source = ""
                         dirty_partial_pending = False
                         active_payload["partial_response"] = ""
 
+                        # Prepare inputs BEFORE setting turn_start_uncertain or persisting pre-write guard
+                        # so local input errors (e.g. missing image file) never falsely mark a turn as started.
+                        prepared_inputs: list[dict[str, Any]] | None = None
+                        if review_target is None:
+                            try:
+                                prepared_inputs = build_user_inputs(
+                                    turn_prompt_for_attempt, getattr(args, "image", None)
+                                )
+                            except (OSError, ValueError, RuntimeError) as inp_exc:
+                                input_prep_failed = True
+                                explicit_start_rejection = True
+                                turn_err = redact(str(inp_exc))
+                                status = "failed"
+                                break
+
+                        if sandbox != "read-only" and not args.ephemeral and write_guard_snap is None:
+                            v_wd_g, wd_ok_g, wd_src_g = _current_verified_workdir()
+                            guard_rec: dict[str, Any] = {
+                                "dispatch_id": dispatch_id,
+                                "mode": mode_label,
+                                "phase": phase,
+                                "status": "error",
+                                "turn_started": False,
+                                "start_uncertain": True,
+                                "write_retry_risk": True,
+                                "session_id": tid,
+                                "root_session_id": root_sid,
+                                "parent_session_id": resume_session_id if forked_from_parent else None,
+                                "agy_conversation_id": agy_conv_id,
+                                "title": title,
+                                "title_explicit": bool(explicit_title),
+                                "workdir": v_wd_g or str(workdir),
+                                "workdir_verified": wd_ok_g,
+                                "workdir_source": wd_src_g,
+                                "caller_model": caller_model,
+                                "caller_effort": caller_effort,
+                                "model": model,
+                                "effort": effective_effort,
+                                "sandbox": sandbox,
+                                "account_fp": pre_snap["account_fp"],
+                                "account_label": pre_snap.get("account_label", ""),
+                                "account_workspace": pre_snap.get("account_workspace", ""),
+                                "plan_type": pre_snap["plan_type"],
+                                "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                                "context_files": context_metas,
+                                "elapsed_sec": round(time.monotonic() - t0, 1),
+                                "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
+                                "response": "",
+                                "error": "write_turn_unconfirmed_outcome",
+                            }
+                            guard_rec.update(_extra_retry_fields())
+                            write_guard_snap = _write_interrupted_recovery_snapshot(
+                                dispatch_id, guard_rec, detached=False
+                            )
+                            if write_guard_snap is None:
+                                _record_preturn_failure(
+                                    "failed to persist pre-write recovery guard snapshot; refusing to launch write-mode turn",
+                                    status_override="error",
+                                    snap_obj=pre_snap,
+                                    model_name=model,
+                                    eff_name=effective_effort,
+                                )
+                                return EXIT_ERROR
+
                         try:
+                            turn_start_uncertain = True
                             if review_target is not None:
                                 r_turn = client.call(
                                     "review/start",
@@ -4781,20 +5381,17 @@ def dispatch_turn(
                                     timeout_sec=30.0,
                                 )
                             else:
-                                inputs = build_user_inputs(
-                                    turn_prompt_for_attempt, getattr(args, "image", None)
-                                )
                                 r_turn = client.call(
                                     "turn/start",
                                     {
                                         "threadId": tid,
                                         "model": model,
                                         "effort": resolved_effort,
-                                        "input": inputs,
+                                        "input": prepared_inputs or [],
                                     },
                                     timeout_sec=30.0,
                                 )
-                        except (TimeoutError, RuntimeError) as start_exc:
+                        except (TimeoutError, RuntimeError, OSError, ValueError) as start_exc:
                             start_transport_uncertain = True
                             turn_err = redact(str(start_exc))
                             status = "timeout" if isinstance(start_exc, TimeoutError) else "error"
@@ -4803,6 +5400,7 @@ def dispatch_turn(
                         if not start_transport_uncertain:
                             if "error" in r_turn:
                                 explicit_start_rejection = True
+                                turn_start_uncertain = False
                                 turn_err = json.dumps(r_turn["error"], ensure_ascii=False)
                                 status = "failed"
                             else:
@@ -4813,6 +5411,7 @@ def dispatch_turn(
                                     turn_err = "missing_turn_id_in_start_response"
                                     status = "error"
                                 else:
+                                    turn_start_uncertain = False
                                     eff_timeout = (
                                         float(args.timeout)
                                         if getattr(args, "timeout", None)
@@ -4927,21 +5526,30 @@ def dispatch_turn(
                                 if auth_stable_at_init:
                                     save_quota_cache(post_snap, expected_auth_sig=sampled_auth_sig)
                             eff_outputs = outputs or attempt1_partials
+                            q_mid_write_risk = bool(
+                                inherited_write_retry_risk
+                                or (sandbox != "read-only" and (bool(started_turn_id) or turn_start_uncertain))
+                            )
                             q_mid_saved = False
                             if not args.ephemeral:
+                                v_wd_mid, wd_ok_mid, wd_src_mid = _current_verified_workdir()
                                 q_mid_rec: dict[str, Any] = {
                                     "dispatch_id": dispatch_id,
                                     "mode": mode_label,
                                     "phase": phase,
                                     "status": "quota_exhausted",
                                     "turn_started": bool(started_turn_id),
+                                    "start_uncertain": bool(turn_start_uncertain),
+                                    "write_retry_risk": q_mid_write_risk,
                                     "session_id": tid,
                                     "root_session_id": root_sid,
                                     "parent_session_id": resume_session_id if forked_from_parent else None,
                                     "agy_conversation_id": agy_conv_id,
                                     "title": title,
                                     "title_explicit": bool(explicit_title),
-                                    "workdir": str(workdir),
+                                    "workdir": v_wd_mid or str(workdir),
+                                    "workdir_verified": wd_ok_mid,
+                                    "workdir_source": wd_src_mid,
                                     "caller_model": caller_model,
                                     "caller_effort": caller_effort,
                                     "model": model,
@@ -4964,6 +5572,14 @@ def dispatch_turn(
                                 }
                                 q_mid_rec.update(_extra_retry_fields())
                                 q_mid_saved = append_history_record(q_mid_rec)
+                                if write_guard_snap is not None:
+                                    if q_mid_saved or not q_mid_write_risk:
+                                        with contextlib.suppress(OSError):
+                                            write_guard_snap.unlink(missing_ok=True)
+                                    else:
+                                        _write_interrupted_recovery_snapshot(
+                                            dispatch_id, q_mid_rec, detached=True
+                                        )
                             maybe_open_in_codex_desktop(tid, open_desktop=args.open_desktop, ephemeral=args.ephemeral)
                             print_quota_exhausted_banner(
                                 post_snap,
@@ -4972,7 +5588,7 @@ def dispatch_turn(
                                 dispatch_id=dispatch_id,
                                 root_session_id=root_sid,
                                 history_saved=q_mid_saved if not args.ephemeral else None,
-                                allow_write_retry=bool(sandbox != "read-only" and started_turn_id),
+                                allow_write_retry=q_mid_write_risk,
                             )
                             return EXIT_QUOTA_EXHAUSTED
                         break
@@ -4991,21 +5607,30 @@ def dispatch_turn(
                         active_payload["activity"] = "正在保存已生成内容并安全终止…"
                         active_payload["partial_response"] = partial_saved_text[:32000]
                         write_active_turn(active_payload)
+                    int_write_risk = bool(
+                        inherited_write_retry_risk
+                        or (sandbox != "read-only" and (bool(started_turn_id) or turn_start_uncertain))
+                    )
                     int_hist_saved = False
                     if not args.ephemeral and tid:
+                        v_wd_int, wd_ok_int, wd_src_int = _current_verified_workdir()
                         int_record: dict[str, Any] = {
                             "dispatch_id": dispatch_id,
                             "mode": mode_label,
                             "phase": phase,
                             "status": "interrupted",
                             "turn_started": bool(started_turn_id),
+                            "start_uncertain": bool(turn_start_uncertain),
+                            "write_retry_risk": int_write_risk,
                             "session_id": tid,
                             "root_session_id": root_sid,
                             "parent_session_id": resume_session_id if forked_from_parent else None,
                             "agy_conversation_id": agy_conv_id,
                             "title": title,
                             "title_explicit": bool(explicit_title),
-                            "workdir": str(workdir),
+                            "workdir": v_wd_int or str(workdir),
+                            "workdir_verified": wd_ok_int,
+                            "workdir_source": wd_src_int,
                             "caller_model": caller_model,
                             "caller_effort": caller_effort,
                             "model": model,
@@ -5023,12 +5648,13 @@ def dispatch_turn(
                             "error": "interrupted_by_signal",
                         }
                         int_record.update(_extra_retry_fields())
-                        rec_snap = _write_interrupted_recovery_snapshot(dispatch_id, int_record)
+                        rec_snap = _write_interrupted_recovery_snapshot(dispatch_id, int_record, detached=False)
                         int_hist_saved = append_history_record(int_record, lock_timeout=3.5)
                         if int_hist_saved and rec_snap is not None:
                             with contextlib.suppress(OSError):
                                 rec_snap.unlink(missing_ok=True)
                         elif rec_snap is not None and rec_snap.is_file():
+                            _write_interrupted_recovery_snapshot(dispatch_id, int_record, detached=True)
                             int_hist_saved = True
                     client.interrupt_turn(tid, started_turn_id)
                     print(
@@ -5047,7 +5673,7 @@ def dispatch_turn(
                         )
                         if int_hist_saved:
                             print(
-                                f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=bool(sandbox != 'read-only' and started_turn_id))}"
+                                f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=int_write_risk)}"
                             )
                     print(f"[model-council] interrupted (recoverable session_id={tid or 'none'})", file=sys.stderr)
                     return 130
@@ -5081,21 +5707,30 @@ def dispatch_turn(
                 ok = status == "completed" and not turn_err and bool(final_text)
                 rec_status = "ok" if ok else ("timeout" if status == "timeout" else "error")
 
+                final_write_risk = bool(
+                    inherited_write_retry_risk
+                    or (sandbox != "read-only" and (bool(started_turn_id) or turn_start_uncertain))
+                )
                 hist_saved = False
                 if not args.ephemeral:
+                    v_wd_fin, wd_ok_fin, wd_src_fin = _current_verified_workdir()
                     final_rec: dict[str, Any] = {
                         "dispatch_id": dispatch_id,
                         "mode": mode_label,
                         "phase": phase,
                         "status": rec_status,
                         "turn_started": bool(started_turn_id),
+                        "start_uncertain": bool(turn_start_uncertain),
+                        "write_retry_risk": False if ok else final_write_risk,
                         "session_id": tid,
                         "root_session_id": root_sid,
                         "parent_session_id": resume_session_id if forked_from_parent else None,
                         "agy_conversation_id": agy_conv_id,
                         "title": title,
                         "title_explicit": bool(explicit_title),
-                        "workdir": str(workdir),
+                        "workdir": v_wd_fin or str(workdir),
+                        "workdir_verified": wd_ok_fin,
+                        "workdir_source": wd_src_fin or ("initial" if not resume_session_id else ""),
                         "caller_model": caller_model,
                         "caller_effort": caller_effort,
                         "model": model,
@@ -5114,6 +5749,14 @@ def dispatch_turn(
                     }
                     final_rec.update(_extra_retry_fields())
                     hist_saved = append_history_record(final_rec)
+                    if write_guard_snap is not None:
+                        if hist_saved or (not ok and not final_write_risk):
+                            with contextlib.suppress(OSError):
+                                write_guard_snap.unlink(missing_ok=True)
+                        else:
+                            # History append failed after a write-mode turn started/completed:
+                            # leave detached recovery record on disk so future retries see it!
+                            _write_interrupted_recovery_snapshot(dispatch_id, final_rec, detached=True)
 
                 maybe_open_in_codex_desktop(tid, open_desktop=args.open_desktop, ephemeral=args.ephemeral)
 
@@ -5156,7 +5799,7 @@ def dispatch_turn(
                     )
                     if hist_saved:
                         print(
-                            f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=bool(sandbox != 'read-only' and started_turn_id))}"
+                            f"retry_hint: {format_retry_hint(dispatch_id, allow_write_retry=final_write_risk)}"
                         )
                     if sandbox != "read-only":
                         print("resume_note: 写入任务续接前请先核实工作区里已经完成的修改，避免重复执行。")
@@ -6250,6 +6893,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
 
 
 def _resolve_root_for_record(records: list[dict[str, Any]], target_rec: dict[str, Any]) -> str:
+    explicit = str(target_rec.get("root_session_id") or "").strip()
+    if explicit:
+        return explicit
     parent_of: dict[str, str] = {}
     explicit_root_of: dict[str, str] = {}
     for r in records:
@@ -6261,9 +6907,6 @@ def _resolve_root_for_record(records: list[dict[str, Any]], target_rec: dict[str
         if sid and rsid:
             explicit_root_of[sid] = rsid
 
-    explicit = str(target_rec.get("root_session_id") or "").strip()
-    if explicit:
-        return explicit
     cur = str(target_rec.get("session_id") or "").strip()
     if cur in explicit_root_of:
         return explicit_root_of[cur]
@@ -6306,7 +6949,7 @@ def _print_history_record(rec: dict[str, Any]) -> int:
         print(f"error: {redact(str(rec['error']))}")
     if rec_status != "ok" and did:
         print(
-            f"retry_hint: {format_retry_hint(did, allow_write_retry=bool(sbx != 'read-only' and rec.get('turn_started')))}"
+            f"retry_hint: {format_retry_hint(did, allow_write_retry=_record_has_write_retry_risk(rec))}"
         )
     resp_text = str(rec.get("response") or "")
     if resp_text:
@@ -6339,56 +6982,64 @@ def cmd_retry(args: argparse.Namespace) -> int:
     with history_file_lock(timeout_sec=min(15.0, max(1.0, float(getattr(args, "lock_timeout", 30.0) or 30.0)))):
         _, records = _read_history_records_locked()
 
-    target_idx = -1
-    target_rec: dict[str, Any] | None = None
-    for idx, rec in enumerate(records):
-        if str(rec.get("dispatch_id") or "").strip() == target_did:
-            target_idx = idx
-            target_rec = rec
-            break
-
+    force_retry = bool(getattr(args, "force", False))
+    allow_write_retry = bool(getattr(args, "allow_write_retry", False))
+    target_rec, v_code, v_info = _validate_retry_target_locked(
+        records,
+        target_did,
+        expected_conv=expected_conv,
+        force=force_retry,
+        allow_write_retry=allow_write_retry,
+    )
     if target_rec is None:
-        print(f"[model-council] dispatch_id not found in history: {target_did}", file=sys.stderr)
+        if v_code == "not_found":
+            print(f"[model-council] dispatch_id not found in history: {target_did}", file=sys.stderr)
+        elif v_code == "not_retryable":
+            print(
+                f"[model-council] cannot retry dispatch_id={target_did} "
+                f"(mode={v_info.get('mode')}, status={v_info.get('status')}).",
+                file=sys.stderr,
+            )
+        elif v_code == "cross_conversation":
+            print(
+                f"[model-council] refused retry: dispatch_id={target_did} does not belong to conversation {expected_conv}.",
+                file=sys.stderr,
+            )
+        elif v_code == "already_superseded":
+            sup_did = str(v_info.get("superseded_by_dispatch_id") or "")
+            print("[model-council] mode=retry status=already_superseded")
+            if sup_did:
+                print(f"superseded_by_dispatch_id: {sup_did}")
+                print(
+                    f'show_hint: "{sys.executable}" "{Path(__file__).resolve()}" show --dispatch-id {sup_did}'
+                )
+            print(
+                f"[model-council] dispatch_id={target_did} was already superseded by completed turn "
+                f"{sup_did}; pass --force to override.",
+                file=sys.stderr,
+            )
+        elif v_code == "superseded_by_write_risk":
+            later_did = str(v_info.get("later_dispatch_id") or "")
+            print(
+                f"[model-council] status=write_retry_confirm_required: a later retry ({later_did}) "
+                f"already started or risked workspace edits; retry {later_did} with --allow-write-retry instead.",
+                file=sys.stderr,
+            )
+        elif v_code == "write_retry_confirm_required":
+            print(
+                f"[model-council] status=write_retry_confirm_required: dispatch_id={target_did} had write access "
+                "and may have already started before interruption. Inspect workspace state first, then pass --allow-write-retry.",
+                file=sys.stderr,
+            )
         return EXIT_USAGE
 
+    target_idx = int(v_info["target_idx"])
+    target_root = str(v_info["target_root"])
+    rec_conv = str(v_info["rec_conv"])
+    has_write_risk = bool(v_info["has_write_risk"])
     orig_mode = str(target_rec.get("mode") or "discuss")
     orig_status = str(target_rec.get("status") or "ok")
-    if orig_mode in ("conclude", "lifecycle") or orig_status == "ok":
-        print(
-            f"[model-council] cannot retry dispatch_id={target_did} (mode={orig_mode}, status={orig_status}).",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
-
-    rec_conv = str(target_rec.get("agy_conversation_id") or "").strip()
-    if expected_conv and rec_conv != expected_conv:
-        print(
-            f"[model-council] refused retry: dispatch_id={target_did} does not belong to conversation {expected_conv}.",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
-
-    target_root = _resolve_root_for_record(records, target_rec)
     orig_sid = str(target_rec.get("session_id") or "").strip()
-
-    # Check if already superseded by a later completed turn in the same (root, conversation) group
-    if not getattr(args, "force", False):
-        for later in records[target_idx + 1 :]:
-            l_mode = str(later.get("mode") or "")
-            if l_mode in ("conclude", "lifecycle"):
-                continue
-            if str(later.get("status") or "") != "ok":
-                continue
-            l_conv = str(later.get("agy_conversation_id") or "").strip()
-            if rec_conv and l_conv and l_conv != rec_conv:
-                continue
-            if _resolve_root_for_record(records, later) == target_root:
-                print(
-                    f"[model-council] dispatch_id={target_did} was already superseded by completed turn "
-                    f"{later.get('dispatch_id')}; pass --force to override.",
-                    file=sys.stderr,
-                )
-                return EXIT_USAGE
 
     has_prior_ok_on_sid = bool(
         orig_sid
@@ -6401,14 +7052,7 @@ def cmd_retry(args: argparse.Namespace) -> int:
     )
 
     rec_sandbox = str(target_rec.get("sandbox") or "read-only")
-    was_started = bool(target_rec.get("turn_started"))
-    if rec_sandbox != "read-only" and was_started and not getattr(args, "allow_write_retry", False):
-        print(
-            f"[model-council] status=write_retry_confirm_required: dispatch_id={target_did} had write access "
-            "and already started before interruption. Inspect workspace state first, then pass --allow-write-retry.",
-            file=sys.stderr,
-        )
-        return EXIT_USAGE
+    may_have_started = _record_may_have_started(target_rec) or has_write_risk
 
     spec = target_rec.get("retry_spec") if isinstance(target_rec.get("retry_spec"), dict) else {}
     orig_resume_sid = str(spec.get("resume_session_id") or "").strip()
@@ -6440,7 +7084,7 @@ def cmd_retry(args: argparse.Namespace) -> int:
 
     eff_review_target: dict[str, Any] | None = None
     if review_target is not None:
-        if was_started and target_resume_sid:
+        if may_have_started and target_resume_sid:
             eff_prompt = (
                 f"上一轮独立代码终审因{reason_cn}中断，现从上次断点继续。"
                 "请接续本线程已有核查进展，保留已有结果，不必重复执行已确认无变化的只读命令，直接补全并输出完整审查结论。"
@@ -6448,7 +7092,7 @@ def cmd_retry(args: argparse.Namespace) -> int:
         else:
             eff_review_target = review_target
             eff_prompt = ""
-    elif not was_started:
+    elif not may_have_started:
         eff_prompt = base_prompt
     elif rec_sandbox != "read-only":
         eff_prompt = (
@@ -6483,8 +7127,25 @@ def cmd_retry(args: argparse.Namespace) -> int:
             print(f"[model-council] warning: skipping missing image attachment on retry: {Path(str(ip)).name}", file=sys.stderr)
 
     rec_workdir = str(target_rec.get("workdir") or "").strip()
-    if rec_workdir and not Path(rec_workdir).is_dir():
-        print(f"[model-council] original workdir no longer exists: {rec_workdir}", file=sys.stderr)
+    rec_wd_trusted = _record_has_trusted_workdir(target_rec)
+    orig_explicit_cd = spec.get("explicit_cd") is True
+    retry_cd: str | None = None
+    if target_resume_sid:
+        if orig_explicit_cd and rec_wd_trusted and rec_workdir:
+            retry_cd = rec_workdir
+    else:
+        if rec_wd_trusted and rec_workdir:
+            retry_cd = rec_workdir
+        elif rec_sandbox != "read-only":
+            print(
+                f"[model-council] refused write-mode retry for {target_did}: "
+                "could not verify original workspace directory; re-run with explicit -C <project_dir>.",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+
+    if retry_cd and not Path(retry_cd).is_dir():
+        print(f"[model-council] original workdir no longer exists: {retry_cd}", file=sys.stderr)
         return EXIT_USAGE
 
     eff_conv = expected_conv or rec_conv
@@ -6494,7 +7155,7 @@ def cmd_retry(args: argparse.Namespace) -> int:
 
     eff_mode = "resume" if target_resume_sid else (orig_mode if orig_mode in ("discuss", "plan-audit", "run", "review") else "discuss")
     dispatch_args = argparse.Namespace(
-        cd=rec_workdir or None,
+        cd=retry_cd,
         model=getattr(args, "model", None) or spec.get("requested_model") or None,
         effort=getattr(args, "effort", None) or spec.get("requested_effort") or None,
         caller_model=caller_model or None,
@@ -6531,6 +7192,10 @@ def cmd_retry(args: argparse.Namespace) -> int:
         allow_model_fallback=True,
         retry_fallback_fresh_thread=not has_prior_ok_on_sid,
         explicit_conversation_id=eff_conv or None,
+        inherited_write_retry_risk=has_write_risk,
+        retry_force=force_retry,
+        retry_allow_write=allow_write_retry,
+        explicit_cd_flag=orig_explicit_cd,
     )
 
 
@@ -6556,25 +7221,48 @@ def cmd_wait(args: argparse.Namespace) -> int:
         return EXIT_USAGE
     conv_id = resolve_effective_agy_conversation_id(raw_conv or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
     target_did = (getattr(args, "dispatch_id", None) or "").strip()
-    wait_timeout = float(getattr(args, "timeout", 960.0) or 960.0)
+    raw_timeout = getattr(args, "timeout", None)
+    hard_timeout = None if raw_timeout is None else max(1.0, float(raw_timeout))
 
     t0 = time.monotonic()
+    last_tick = t0
     last_hb = t0
     tracked_did = target_did
-    deadline = t0 + max(1.0, wait_timeout)
+    exec_elapsed = 0.0
+    queue_elapsed = 0.0
+    max_default_queue_sec = 2100.0
 
-    while time.monotonic() < deadline:
-        live = read_live_active_turn(agy_conv_id=conv_id or None)
+    while True:
+        now_m = time.monotonic()
+        dt_sec = max(0.0, now_m - last_tick)
+        last_tick = now_m
+
+        if hard_timeout is not None and (now_m - t0) >= hard_timeout:
+            break
+
+        if tracked_did:
+            live = find_live_active_turn_by_dispatch_id(tracked_did, agy_conv_id=conv_id or None)
+        else:
+            live = read_live_active_turn(agy_conv_id=conv_id or None)
         live_did = str((live or {}).get("dispatch_id") or "").strip()
-        if live and (not target_did or live_did == target_did):
-            if live_did:
+        if live and (not tracked_did or live_did == tracked_did):
+            if live_did and not tracked_did:
                 tracked_did = live_did
-            now_m = time.monotonic()
+            live_state = str(live.get("state") or "working")
+            if live_state == "queued":
+                queue_elapsed += dt_sec
+                if hard_timeout is None and queue_elapsed >= max_default_queue_sec:
+                    break
+            else:
+                exec_elapsed += dt_sec
+                default_exec_budget = 1500.0 if str(live.get("sandbox") or "read-only") != "read-only" else 1300.0
+                if hard_timeout is None and exec_elapsed >= default_exec_budget:
+                    break
             if now_m - last_hb >= 15.0:
                 last_hb = now_m
                 print(
                     f"[model-council] [wait +{int(now_m - t0)}s] dispatch_id={tracked_did or 'active'} "
-                    f"state={live.get('state', 'working')} · {live.get('activity', 'GPT 正在处理任务…')}",
+                    f"state={live_state} · {live.get('activity', 'GPT 正在处理任务…')}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -6673,7 +7361,7 @@ def add_common_flags(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="ModelCouncil (模型议会) official-direct Codex peer orchestrator for Antigravity (v4.7.0)"
+        description="ModelCouncil (模型议会) official-direct Codex peer orchestrator for Antigravity (v4.7.1)"
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -6886,7 +7574,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wait.add_argument("--dispatch-id", help="Optional specific active dispatch_id to wait for")
     p_wait.add_argument("--conversation", help="Optional Antigravity conversation ID")
-    p_wait.add_argument("--timeout", type=float, default=960.0, help="Max wait time in seconds")
+    p_wait.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Optional hard max wait time in seconds (default: excludes queued wait, 1300s read-only / 1500s write budget)",
+    )
     p_wait.set_defaults(func=cmd_wait)
 
     p_show = sub.add_parser(

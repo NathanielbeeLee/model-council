@@ -7,7 +7,7 @@
 **为 Google Antigravity 打造的异构双模型对等思辨、共识共创与交叉终审插件**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.7.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.7.1-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#安装指南)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 

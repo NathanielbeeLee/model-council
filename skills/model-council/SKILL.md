@@ -9,7 +9,7 @@ description: >-
   task complexity alone, quoted examples, plugin usage questions, OpenAI SDK coding, or subagents.
 ---
 
-# ModelCouncil · 模型议会 (v4.7 · Per-Account Concurrency Control & Seamless Recovery Edition)
+# ModelCouncil · 模型议会 (v4.7.1 · Per-Account Concurrency Control & Write-Safe Recovery Edition)
 
 ## 0. Mandatory Session-Scoped Activation Gate
 
@@ -109,13 +109,13 @@ Never modify `~/.codex/auth.json` or account-switcher storage yourself. When `co
 2. **On Wakeup (Automatic Panel Retry Handoff OR 3-Minute Timer OR User Reply)**:
    - **Path 1 — Woken by `[ModelCouncil 面板重试已完成]` (`retry_status: ok`)**:
      - The right-side `模型议会` panel ALREADY retried `<source_dispatch_id>` and returned the completed GPT response under `dispatch_id=<NEW_DID>` (and automatically cancelled any pending 3-minute timer!).
-     - **Do NOT re-run `quota` or re-dispatch `<source_dispatch_id>`**. If the notification response was truncated past 24 KB, read the complete response with `council_dispatch.py show --dispatch-id <NEW_DID>`.
+     - **Do NOT re-run `quota` or re-dispatch `<source_dispatch_id>`**. If the notification response was truncated and `history_saved: true`, read the complete response with `council_dispatch.py show --dispatch-id <NEW_DID>` (if `history_saved: false`, absorb the inline response directly and skip `conclude`).
      - Immediately absorb GPT's feedback and **continue all remaining steps of the overarching task from the breakpoint until complete**! (If you already processed `<NEW_DID>` via `wait`, ignore the duplicate notice.)
    - **Path 2 — Woken by 3-Minute Timer or User Reply**:
      - **First re-verify** `Session` is still `ON` and the user did not ask to skip GPT (`SKIP`); if disabled or skipped, finish all remaining steps directly with the current main model without calling `council_dispatch.py`.
      - Otherwise inspect workspace state (`git status --short`, `git diff`, and `git diff --cached` in Git repos; modified target files and `scratch/council-handoff.md` in non-Git workspaces).
      - Run `council_dispatch.py quota --refresh --prev-account <ACCOUNT_FP> -m <RESOLVED_MODEL>`:
-       - If `quota` exits **`11`** (`status=busy` and prints `active_dispatch_id` / `wait_hint`, meaning a right-panel retry is already streaming!): **do NOT abort or fall back**—run `council_dispatch.py wait --dispatch-id <ACTIVE_DID>` (`NotificationTimeoutSeconds=90`) to await the result, then continue all remaining task steps!
+       - If `quota` exits **`11`** (`status=busy` and prints `active_dispatch_id` / `wait_hint` with `active_initiated_by=board_retry` or matching `active_retried_from`): **do NOT abort or fall back**—run `council_dispatch.py wait --dispatch-id <ACTIVE_DID>` (`NotificationTimeoutSeconds=90`) to await the result, then continue all remaining task steps!
        - If `quota` exits **`0`** (`can_continue_gpt: true`, whether switched to a new account OR current account quota reset/topped up): immediately continue from the exact breakpoint using `council_dispatch.py retry --dispatch-id <DID>` (adding `--allow-write-retry` only after inspecting workspace for started write-mode turns), and **carry all remaining task steps to completion**!
        - If `quota` exits **`10`** (still exhausted): **do not start a second 180s timer**—immediately continue from the breakpoint and finish all remaining task steps seamlessly with the current main model (never stop mid-task).
 

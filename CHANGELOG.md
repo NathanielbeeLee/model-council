@@ -2,6 +2,21 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.7.1] - 2026-12-16
+
+### Fixed
+- **Write-mode retry safety & pre-RPC crash/disk-full protection (`council_dispatch.py`, `council_board/main.mjs`)**:
+  - Added `turn_start_uncertain` and `write_retry_risk` chain inheritance (plus legacy `retried_from_dispatch_id` ancestor walk & `missing_turn_id_in_start_response` detection in both Python and Node), strict `allowWriteRetry === true` backend validation, and JSON parse error handling (`JSONDecodeError` / malformed app-server lines) on `turn/start`, `review/start`, and `wait_for_turn`.
+  - Persisted an atomic pre-RPC write-guard recovery snapshot (`recover-<dispatch_id>.json`) before launching write-mode `turn/start` (refusing to launch if persistence fails), leaving a detached recovery record when `append_history_record` fails and reclaiming predecessor snapshots under `serial_dispatch_lock` even if an exited predecessor PID is still an unreaped zombie.
+  - Hardened `_validate_retry_target_locked` (shared pre-lock and post-lock inside `serial_dispatch_lock` + `history_file_lock`) to prevent duplicate concurrent replays (`status=already_superseded` / `superseded_by_write_risk`), ensure `--force` never bypasses `--allow-write-retry` after subsequent writes, and keep `workdir_verified` strictly truthful (preventing unverified read-only `resume` records or stale caller `cwd` from poisoning subsequent write-mode resumes).
+- **Targeted atomic concurrency bump, hard 6-slot physical ceiling & auth-switch guard (`council_dispatch.py`, `council_board/main.mjs`, `app.js`)**:
+  - Upgraded queued instant-start to protocol v2 (`queue_protocol: 2`) using atomic JSON `bypass-<dispatch_id>.req` payloads (`action`, `account_fp`, `dispatch_id`, `ts`) claimed inside `acct-<fp>-gate.lock`, preventing slot stealing across queued conversations, never downgrading or double-bumping concurrent manual limit raises (`mode="at_least"` inside `settings.lock`), and re-checking `expected_auth_sig` inside both `gate.lock` and `settings.lock` so mid-wait Codex account switches never mutate the previous account's limit.
+  - Enforced `6` as a hard physical concurrency ceiling (eliminating lockless 7th handles and disabling queue start buttons with clear status at `6/6` or on legacy v1 processes), tracked explicit `slot_acquired` so pre-flight turns do not inflate running counts, suppressed misleading forward-pulse animations while queued, and added a 5-second bounded safety unlock (`onCancel` zero-wakeup compliant) for queue action buttons.
+- **Non-blocking async cancellation, >140 KB CRLF handoff integrity & notification safety (`council_board/main.mjs`, `app.js`)**:
+  - Converted `cancelVerifiedActiveTurn` (including `ps` / `powershell.exe` / `taskkill` checks and wait ticks) to fully non-blocking async I/O.
+  - Replaced single-buffer stdout capture in `createBoardRetryController` with `StringDecoder('utf8')` + separate 16 KB head / 48 KB body buffers + UTF-16 surrogate-safe slicing (`sliceSafeUtf16`), blocking fake success notifications (`incomplete_handoff`) when truncated output is unsaved, ensuring error guard snapshots never masquerade as saved `ok` records, keeping `inflightByConv` locked through notification completion, lowering Windows handoff budget to 12,000 UTF-16 units, and restricting compact retry fallback strictly to verified spawn/arg-length errors (`E2BIG` / `ENAMETOOLONG` — never matching response text or ambiguous Windows timeouts).
+  - Persisted `reason: queue_timeout` to distinguish concurrency queue timeouts from connection/RPC timeouts and session-lock busy, reset `started_at` on dequeue, prepared inputs before marking `turn_start_uncertain`, excluded queued wait from `cmd_wait`'s default execution budget while scanning all active files for locked `dispatch_id`, and omitted round numbers on unstarted pre-turn failures with status-aware UI/brief labels.
+
 ## [4.7.0] - 2026-12-16
 
 ### Added

@@ -1032,6 +1032,26 @@
     });
   }
 
+  function isQueueTimeoutTurn(t) {
+    if (!t || String(t.status || '') !== 'timeout') return false;
+    if (String(t.reason || '') === 'queue_timeout') return true;
+    return /account concurrency|queue[\s_]+(?:wait\s+)?timeout/i.test(String(t.error || ''));
+  }
+
+  function describeUnstartedTurnLabel(t) {
+    const st = String((t && t.status) || '');
+    if (st === 'quota_exhausted') {
+      return { full: '额度拦截', short: '拦截', brief: '派发前额度拦截' };
+    }
+    if (st === 'timeout') {
+      if (isQueueTimeoutTurn(t)) {
+        return { full: '排队超时', short: '超时', brief: '排队等待超时' };
+      }
+      return { full: '启动超时', short: '超时', brief: '派发前连接超时' };
+    }
+    return { full: '启动失败', short: '未启', brief: '派发前启动失败' };
+  }
+
   function buildSessionMarkdownBrief(session) {
     if (!session) return '';
     const { cleanTitle, category } = parseCleanTitle(session.title, session.mode);
@@ -1066,7 +1086,7 @@
     }
 
     for (const t of dialogueTurns) {
-      const rHead = t.roundNumber ? `第 ${t.roundNumber} 轮` : '派发前额度拦截';
+      const rHead = t.roundNumber ? `第 ${t.roundNumber} 轮` : describeUnstartedTurnLabel(t).brief;
       const phasePart = t.phase ? ` · ${t.phase}` : '';
       const stPart = t.status && t.status !== 'ok' && !t.isLive ? ` (${t.status})` : '';
       lines.push('', `## ${rHead}${phasePart}${stPart}`);
@@ -1266,7 +1286,7 @@
       : 'smooth';
   }
 
-  const UI_VERSION = '4.7.0';
+  const UI_VERSION = '4.7.1';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -1332,6 +1352,8 @@
     retryStatus: null,
     retrySubmittingDispatchId: '',
     queueActionSubmittingId: '',
+    queueActionAccountFp: '',
+    queueActionToken: 0,
     seenRetryOutcomeId: '',
     searchOpen: false,
     quotaDrawerOpen: false,
@@ -1958,15 +1980,44 @@
     );
   }
 
+  function getQueuedTurnControlState(turnLike) {
+    const maxLim = (state.concurrency && state.concurrency.maxLimit) || 6;
+    const qFp = String((turnLike && (turnLike.queueAccountFp || turnLike.accountFp)) || '').trim();
+    const byAcct =
+      state.concurrency && Array.isArray(state.concurrency.byAccount)
+        ? state.concurrency.byAccount.find((a) => a && a.accountFp === qFp)
+        : null;
+    const runningOnAcct = Math.max(
+      Number((turnLike && turnLike.queueActiveCount) || 0),
+      byAcct ? Number(byAcct.running || 0) : 0
+    );
+    const queueLim = Number((turnLike && turnLike.queueLimit) || (byAcct && byAcct.limit) || 0);
+    const queueProto = Number((turnLike && turnLike.queueProtocol) || 1);
+    const isLegacyProto = queueProto < 2;
+    const atPhysicalCeiling = runningOnAcct >= maxLim;
+    const atLimitCeiling = queueLim >= maxLim;
+    return {
+      maxLim,
+      qFp,
+      runningOnAcct,
+      queueLim,
+      queueProto,
+      isLegacyProto,
+      atPhysicalCeiling,
+      atLimitCeiling,
+    };
+  }
+
   function renderActiveState(force = false) {
     const act = state.activeTurn;
+    const actQCtl = act ? getQueuedTurnControlState(act) : null;
     const viewingLive =
       act &&
       state.sessions.some(
         (s) => s.liveDispatchId === act.dispatchId && s.rootSessionId === state.selectedRootId
       );
     const sig = act
-      ? `${act.dispatchId}|${act.state}|${act.activity}|${act.waitingLong}|${viewingLive}|${act.model}|${act.queueActiveCount || 0}/${act.queueLimit || 0}|${state.queueActionSubmittingId}`
+      ? `${act.dispatchId}|${act.state}|${act.queueProtocol || 1}|${act.queueAccountFp || ''}|${act.activity}|${act.waitingLong}|${viewingLive}|${act.model}|${act.queueActiveCount || 0}/${act.queueLimit || 0}|${(actQCtl && actQCtl.runningOnAcct) || 0}|${state.queueActionSubmittingId}`
       : 'idle';
     if (!force && sig === state.activeSig) return;
     state.activeSig = sig;
@@ -1984,12 +2035,33 @@
     const waitHint = !isQueued && act.waitingLong ? '（等待响应…）' : '';
     const jumpHint = viewingLive ? '' : ' · 查看';
     const timerStart = isQueued ? act.queuedAt || act.startedAt : act.startedAt;
-    const queueBtnsHtml = isQueued
-      ? `
-        <button type="button" class="btn-queue-inline" data-queue-act="bump_and_start" data-dispatch-id="${esc(act.dispatchId)}" title="将该账号并发上限 +1 并立即启动"${isSubmitting ? ' disabled' : ''}>${isSubmitting ? '启动中…' : '立即开始(+1)'}</button>
-        <button type="button" class="btn-queue-inline-ghost" data-queue-act="bypass_once" data-dispatch-id="${esc(act.dispatchId)}" title="不改账号上限，仅本次临时插队启动"${isSubmitting ? ' disabled' : ''}>插队</button>
-      `
-      : '';
+    let queueBtnsHtml = '';
+    if (isQueued && actQCtl) {
+      const btnDisabled = isSubmitting || actQCtl.atPhysicalCeiling || actQCtl.isLegacyProto;
+      const bumpLabel = isSubmitting
+        ? '启动中…'
+        : actQCtl.isLegacyProto
+          ? '旧版等待中'
+          : actQCtl.atPhysicalCeiling
+            ? `已达上限 ${actQCtl.maxLim}/${actQCtl.maxLim}`
+            : actQCtl.atLimitCeiling
+              ? '立即开始(插队)'
+              : '立即开始(+1)';
+      const bumpTitle = actQCtl.isLegacyProto
+        ? '旧版调度进程排队中，将自动等待空槽位'
+        : actQCtl.atPhysicalCeiling
+          ? `该账号已达物理并发上限（${actQCtl.maxLim}/${actQCtl.maxLim}），请等待任一会话结束`
+          : '将该账号并发上限 +1 并立即启动';
+      const bypassTitle = actQCtl.isLegacyProto
+        ? '旧版调度进程暂不支持远程排队控制'
+        : actQCtl.atPhysicalCeiling
+          ? `该账号已达物理并发上限（${actQCtl.maxLim}/${actQCtl.maxLim}），无法继续插队`
+          : '不改账号上限，仅本次临时插队启动';
+      queueBtnsHtml = `
+        <button type="button" class="btn-queue-inline" data-queue-act="bump_and_start" data-dispatch-id="${esc(act.dispatchId)}" data-queue-acct-fp="${esc(actQCtl.qFp)}" title="${esc(bumpTitle)}"${btnDisabled ? ' disabled' : ''}>${esc(bumpLabel)}</button>
+        <button type="button" class="btn-queue-inline-ghost" data-queue-act="bypass_once" data-dispatch-id="${esc(act.dispatchId)}" data-queue-acct-fp="${esc(actQCtl.qFp)}" title="${esc(bypassTitle)}"${btnDisabled ? ' disabled' : ''}>插队</button>
+      `;
+    }
 
     els.activeBanner.classList.remove('hidden');
     els.activeBanner.classList.toggle('is-queued', isQueued);
@@ -2111,7 +2183,14 @@
         const active = s.rootSessionId === state.selectedRootId ? 'active' : '';
         const { cleanTitle } = parseCleanTitle(s.title, s.mode);
         const rounds = typeof s.dialogueRounds === 'number' ? s.dialogueRounds : s.turns.length;
-        const roundText = rounds > 0 ? `${rounds} 轮` : '准备中';
+        const roundText =
+          rounds > 0
+            ? `${rounds} 轮`
+            : s.isLive
+              ? s.liveState === 'queued'
+                ? '排队中'
+                : '准备中'
+              : '未启动';
         const dot = describeSessionDotState(s);
         const showDot = dot.cls === 'live' || dot.cls === 'warn' || dot.cls === 'err';
         const shortCat = shortCategoryLabel(s.mode);
@@ -2177,10 +2256,13 @@
       `;
     }
 
+    const isQueuedLive = Boolean(session.isLive && session.liveState === 'queued');
     const isResponding = Boolean(session.isLive && session.liveState === 'responding');
-    const isForwardLive = Boolean(session.isLive && !isResponding);
+    const isForwardLive = Boolean(session.isLive && !isResponding && !isQueuedLive);
     const headCaption = session.isLive
-      ? `${latestDialogue ? latestDialogue.phase : '议会进行中'} · 第 ${roundsCount} 轮`
+      ? isQueuedLive
+        ? `排队等待并发槽位 · 第 ${roundsCount} 轮`
+        : `${latestDialogue ? latestDialogue.phase : '议会进行中'} · 第 ${roundsCount} 轮`
       : `议会通信拓扑 · 共 ${roundsCount} 轮${totalDur ? ` · 总耗时 ${totalDur}` : ''}`;
 
     return `
@@ -2284,12 +2366,13 @@
     }
     const showPhaseInPill = dialogueTurns.length <= 3;
     dialogueTurns.forEach((t, idx) => {
+      const unstarted = t.roundNumber ? null : describeUnstartedTurnLabel(t);
       const full = t.roundNumber
         ? showPhaseInPill && t.phase
           ? `第 ${t.roundNumber} 轮 · ${t.phase}`
           : `第 ${t.roundNumber} 轮`
-        : '额度拦截';
-      const short = t.roundNumber ? `第 ${t.roundNumber} 轮` : '拦截';
+        : unstarted.full;
+      const short = t.roundNumber ? `第 ${t.roundNumber} 轮` : unstarted.short;
       navItems.push({
         id: `round-${idx + 1}`,
         full,
@@ -2315,7 +2398,7 @@
       const staticLabel = onlyTurn
         ? onlyTurn.roundNumber
           ? `第 ${onlyTurn.roundNumber} 轮 · ${onlyTurn.phase || category}`
-          : '额度拦截'
+          : describeUnstartedTurnLabel(onlyTurn).full
         : category;
       navInnerHtml = `<span class="sticky-static-round">${esc(staticLabel)}</span>`;
     }
@@ -2606,6 +2689,7 @@
     const session = list.find((s) => s.rootSessionId === state.selectedRootId);
     const completedTurns = session ? session.turns.filter((t) => !t.isLive) : [];
     const liveTurn = session ? session.turns.find((t) => t.isLive) : null;
+    const liveQCtl = liveTurn ? getQueuedTurnControlState(liveTurn) : null;
     const topoExp = session ? isTopologyExpanded(session) : false;
     const batchTargets = session ? getBatchArchivableSessions(state.sessions, session.rootSessionId) : [];
     const structureSig = session
@@ -2619,7 +2703,7 @@
           session.archived,
           session.title,
           liveTurn
-            ? `${liveTurn.dispatchId}:${liveTurn.liveState}:${liveTurn.queueActiveCount || 0}/${liveTurn.queueLimit || 0}:${liveTurn.callerModel}:${liveTurn.callerEffort}:${liveTurn.model}:${liveTurn.effort}`
+            ? `${liveTurn.dispatchId}:${liveTurn.liveState}:${liveTurn.queueProtocol || 1}:${liveTurn.queueAccountFp || ''}:${liveTurn.queueActiveCount || 0}/${liveTurn.queueLimit || 0}:${(liveQCtl && liveQCtl.runningOnAcct) || 0}:${liveTurn.callerModel}:${liveTurn.callerEffort}:${liveTurn.model}:${liveTurn.effort}`
             : 'nolive',
           topoExp,
           state.techInfoOpen,
@@ -2748,14 +2832,15 @@
           `
           : `${refsHtml}<div class="msg-body">${renderMarkdown(t.prompt)}</div>`;
 
-        const roundTitle = t.roundNumber ? `第 ${t.roundNumber} 轮` : '额度拦截';
+        const unstartedMeta = t.roundNumber ? null : describeUnstartedTurnLabel(t);
+        const roundTitle = t.roundNumber ? `第 ${t.roundNumber} 轮` : unstartedMeta.full;
         const statusTagText =
           t.status === 'timeout'
-            ? '已超时'
+            ? (t.roundNumber ? '已超时' : '')
             : t.status === 'quota_exhausted'
               ? (t.roundNumber ? '额度已满' : '')
               : t.status && t.status !== 'ok' && !t.isLive
-                ? '已中断'
+                ? (t.roundNumber ? '已中断' : '')
                 : '';
         const roundLabelHtml = `
           <span class="round-label">
@@ -2788,13 +2873,32 @@
           const isSubmittingQueue = Boolean(
             state.queueActionSubmittingId && state.queueActionSubmittingId === t.dispatchId
           );
-          const maxLim = (state.concurrency && state.concurrency.maxLimit) || 6;
-          const atCeiling = Boolean(t.queueLimit && t.queueLimit >= maxLim);
+          const qCtl = getQueuedTurnControlState(t);
+          const btnDisabled = isSubmittingQueue || qCtl.atPhysicalCeiling || qCtl.isLegacyProto;
           const startBtnText = isSubmittingQueue
             ? '正在启动…'
-            : atCeiling
-              ? `立即开始（已达上限 ${maxLim}，插队）`
-              : '立即开始（上限+1）';
+            : qCtl.isLegacyProto
+              ? '旧版调度等待中'
+              : qCtl.atPhysicalCeiling
+                ? `已达物理上限（${qCtl.maxLim}/${qCtl.maxLim}）`
+                : qCtl.atLimitCeiling
+                  ? '立即开始（插队）'
+                  : '立即开始（上限+1）';
+          const queueSubText = qCtl.isLegacyProto
+            ? '该排队任务由旧版调度进程发起，将在前一会话结束后自动开始；新发起的轮次将支持实时调高并发上限与插队。'
+            : qCtl.atPhysicalCeiling
+              ? `该账号已达物理并发上限（${qCtl.maxLim}/${qCtl.maxLim}），请等待任一运行中的会话结束后自动启动。`
+              : '前一会话结束后会自动开始；也可以直接调高该账号并发上限，或仅让本轮临时插队。';
+          const startBtnTitle = qCtl.isLegacyProto
+            ? '旧版调度进程暂不支持远程排队控制'
+            : qCtl.atPhysicalCeiling
+              ? `该账号已达物理并发上限（${qCtl.maxLim}/${qCtl.maxLim}），无法继续增加并发`
+              : '持久化调高该账号并发上限并立即启动本轮';
+          const bypassBtnTitle = qCtl.isLegacyProto
+            ? '旧版调度进程暂不支持远程排队控制'
+            : qCtl.atPhysicalCeiling
+              ? `该账号已达物理并发上限（${qCtl.maxLim}/${qCtl.maxLim}），无法继续插队`
+              : '保持该账号保存的并发上限不变，仅本轮临时插队运行';
           const liveBodyHtml = isQueued
             ? `
                 <div class="queue-box">
@@ -2802,10 +2906,10 @@
                     <span class="live-pulse queued"></span>
                     <span class="queue-box-title" data-live-activity>${esc(t.liveActivity || '当前账号并发已满，排队等待空槽位…')}</span>
                   </div>
-                  <p class="queue-box-sub">前一会话结束后会自动开始；也可以直接调高该账号并发上限，或仅让本轮临时插队。</p>
+                  <p class="queue-box-sub">${esc(queueSubText)}</p>
                   <div class="queue-box-actions">
-                    <button type="button" class="btn-queue-start" data-queue-act="bump_and_start" data-dispatch-id="${esc(t.dispatchId)}" title="持久化调高该账号并发上限并立即启动本轮"${isSubmittingQueue ? ' disabled' : ''}>${ICONS.play}<span>${esc(startBtnText)}</span></button>
-                    <button type="button" class="btn-queue-bypass" data-queue-act="bypass_once" data-dispatch-id="${esc(t.dispatchId)}" title="保持该账号保存的并发上限不变，仅本轮临时插队运行"${isSubmittingQueue ? ' disabled' : ''}>仅本次插队</button>
+                    <button type="button" class="btn-queue-start" data-queue-act="bump_and_start" data-dispatch-id="${esc(t.dispatchId)}" data-queue-acct-fp="${esc(qCtl.qFp)}" title="${esc(startBtnTitle)}"${btnDisabled ? ' disabled' : ''}>${ICONS.play}<span>${esc(startBtnText)}</span></button>
+                    <button type="button" class="btn-queue-bypass" data-queue-act="bypass_once" data-dispatch-id="${esc(t.dispatchId)}" data-queue-acct-fp="${esc(qCtl.qFp)}" title="${esc(bypassBtnTitle)}"${btnDisabled ? ' disabled' : ''}>仅本次插队</button>
                   </div>
                 </div>
               `
@@ -2843,17 +2947,23 @@
 
         const failed = Boolean(t.status && t.status !== 'ok');
         const hasResponse = Boolean(String(t.response || '').trim());
-        const isPreflightQuotaBlock = !t.roundNumber && t.status === 'quota_exhausted' && !hasResponse;
+        const isUnstartedPreTurnFail = !t.roundNumber && !hasResponse;
 
         let failNoteHtml = '';
         if (failed) {
           const durForNote = fmtDuration(t.elapsedSec);
           const baseNote =
             t.status === 'timeout'
-              ? `本轮${durForNote ? `在 ${durForNote} 时` : ''}超时中断`
+              ? !t.roundNumber
+                ? isQueueTimeoutTurn(t)
+                  ? `排队等待并发槽位${durForNote ? `在 ${durForNote} 后` : ''}超时，未启动 GPT 轮次`
+                  : `派发前连接${durForNote ? `在 ${durForNote} 后` : ''}超时，未启动 GPT 轮次`
+                : `本轮${durForNote ? `在 ${durForNote} 时` : ''}超时中断`
               : t.status === 'quota_exhausted'
-                ? (isPreflightQuotaBlock ? '派发前检测到当前账号额度已满，未启动 GPT 轮次' : '额度已满，本轮未能完成')
-                : '本轮异常中断';
+                ? (!t.roundNumber ? '派发前检测到当前账号额度已满，未启动 GPT 轮次' : '额度已满，本轮未能完成')
+                : !t.roundNumber
+                  ? '派发前未能启动 GPT 轮次'
+                  : '本轮异常中断';
           const noteText = hasResponse ? `${baseNote}，以下是已收到的部分回复` : baseNote;
           const canRetryTurn = Boolean(t.isLatestFailedTurn && !session.archived && !session.isLive && t.dispatchId);
           const retryInFlight = Boolean(state.retryStatus && state.retryStatus.inFlight);
@@ -2885,7 +2995,7 @@
         const durTxt = fmtDuration(t.elapsedSec);
         const timeMeta = [durTxt, fmtShortTime(t.isoTime)].filter(Boolean).join(' · ');
 
-        if (isPreflightQuotaBlock) {
+        if (isUnstartedPreTurnFail) {
           return `
             <article class="round-section" id="${anchorId}" data-nav-anchor="${anchorId}">
               <div class="round-divider">
@@ -3010,6 +3120,8 @@
     state.retryStatus = null;
     state.retrySubmittingDispatchId = '';
     state.queueActionSubmittingId = '';
+    state.queueActionAccountFp = '';
+    state.queueActionToken += 1;
     state.seenRetryOutcomeId = '';
     state.selectedRootId = null;
     state.userReadingHistory = false;
@@ -3146,13 +3258,25 @@
       state.retryStatus = data.retryStatus || null;
       state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
 
-      if (
-        state.queueActionSubmittingId &&
-        (!state.activeTurn ||
-          state.activeTurn.dispatchId !== state.queueActionSubmittingId ||
-          state.activeTurn.state !== 'queued')
-      ) {
-        state.queueActionSubmittingId = '';
+      if (state.queueActionSubmittingId) {
+        const curAct = state.activeTurn;
+        const curQCtl = curAct ? getQueuedTurnControlState(curAct) : null;
+        const acctChanged = Boolean(
+          state.queueActionAccountFp &&
+            curQCtl &&
+            curQCtl.qFp &&
+            curQCtl.qFp !== state.queueActionAccountFp
+        );
+        if (
+          !curAct ||
+          curAct.dispatchId !== state.queueActionSubmittingId ||
+          curAct.state !== 'queued' ||
+          acctChanged ||
+          (curQCtl && (curQCtl.atPhysicalCeiling || curQCtl.isLegacyProto))
+        ) {
+          state.queueActionSubmittingId = '';
+          state.queueActionAccountFp = '';
+        }
       }
 
       if (state.activeTurn || !(state.retryStatus && state.retryStatus.inFlight)) {
@@ -3176,6 +3300,8 @@
           ? 'ok'
           : retryOutcome.status === 'quota_exhausted' ||
               retryOutcome.status === 'busy' ||
+              retryOutcome.status === 'queue_timeout' ||
+              retryOutcome.status === 'already_superseded' ||
               retryOutcome.status === 'interrupted'
             ? 'warn'
             : 'error';
@@ -3349,8 +3475,9 @@
       if (queueBtn.disabled) return;
       const did = queueBtn.getAttribute('data-dispatch-id') || '';
       const qAct = queueBtn.getAttribute('data-queue-act') || '';
+      const expectedFp = queueBtn.getAttribute('data-queue-acct-fp') || '';
       if (did && qAct) {
-        void triggerQueuedTurnAction(did, qAct);
+        void triggerQueuedTurnAction(did, qAct, expectedFp);
       }
       return;
     }
@@ -3533,17 +3660,51 @@
     }
   }
 
-  async function triggerQueuedTurnAction(dispatchId, action) {
+  async function triggerQueuedTurnAction(dispatchId, action, expectedAccountFp = '') {
     const did = String(dispatchId || '').trim();
     const act = String(action || '').trim();
+    const expectedFp = String(
+      expectedAccountFp ||
+        (state.activeTurn && (state.activeTurn.queueAccountFp || state.activeTurn.accountFp)) ||
+        ''
+    ).trim();
     if (!did || (act !== 'bump_and_start' && act !== 'bypass_once') || state.queueActionSubmittingId) {
       return;
     }
     const reqConv = currentConversationId();
     const reqEpoch = state.convEpoch;
+    const myToken = ++state.queueActionToken;
     state.queueActionSubmittingId = did;
+    state.queueActionAccountFp = expectedFp;
     renderActiveState(true);
     renderDetail(true);
+
+    const releaseSubmitting = () => {
+      if (state.queueActionToken !== myToken) return;
+      if (!state.queueActionSubmittingId) return;
+      state.queueActionSubmittingId = '';
+      state.queueActionAccountFp = '';
+      if (state.convEpoch === reqEpoch && currentConversationId() === reqConv) {
+        renderActiveState(true);
+        renderDetail(true);
+      }
+    };
+
+    // Bounded 5s safety unlock registered BEFORE apiFetch so stalled POST, ceiling rejection,
+    // account switch, or pane hide (via onCancel) can never leave buttons permanently locked.
+    pollScheduler.scheduleTransient(
+      'queue-action-unlock',
+      () => {
+        if (state.queueActionToken !== myToken || !state.queueActionSubmittingId) return;
+        releaseSubmitting();
+        if (state.convEpoch === reqEpoch && currentConversationId() === reqConv) {
+          void pollState(true);
+        }
+      },
+      5000,
+      { forcePollOnHide: true, onCancel: releaseSubmitting }
+    );
+
     try {
       const res = await apiFetch('/api/queue-action', {
         method: 'POST',
@@ -3551,15 +3712,22 @@
           dispatchId: did,
           action: act,
           conversationId: reqConv,
+          expectedAccountFp: expectedFp,
         }),
       });
       const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
-      if (state.convEpoch !== reqEpoch || currentConversationId() !== reqConv) return;
+      if (
+        state.convEpoch !== reqEpoch ||
+        currentConversationId() !== reqConv ||
+        state.queueActionToken !== myToken
+      ) {
+        return;
+      }
       if (!data.ok) {
-        state.queueActionSubmittingId = '';
-        renderActiveState(true);
-        renderDetail(true);
-        showOpToast(data.error || '启动排队任务失败', 'error', 5000);
+        releaseSubmitting();
+        const kind = data.atMaxCeiling || data.accountChanged || data.legacyProtocol ? 'warn' : 'error';
+        showOpToast(data.error || '启动排队任务失败', kind, 5000);
+        void pollState(true);
         return;
       }
       if (data.settings && typeof data.settings === 'object') {
@@ -3568,17 +3736,19 @@
       }
       showOpToast(data.message || '已触发立即启动，正在连接 Codex…', 'ok', 4000);
       if (data.alreadyStarted) {
-        state.queueActionSubmittingId = '';
+        releaseSubmitting();
       }
       void pollState(true);
       pollScheduler.scheduleTransient('queue-act-kick', () => void pollState(true), 420, {
         forcePollOnHide: true,
       });
     } catch {
-      if (state.convEpoch === reqEpoch && currentConversationId() === reqConv) {
-        state.queueActionSubmittingId = '';
-        renderActiveState(true);
-        renderDetail(true);
+      if (
+        state.convEpoch === reqEpoch &&
+        currentConversationId() === reqConv &&
+        state.queueActionToken === myToken
+      ) {
+        releaseSubmitting();
         showOpToast('排队启动请求异常', 'error', 5000);
       }
     }
@@ -3803,8 +3973,9 @@
       if (queueBtn.disabled) return;
       const did = queueBtn.getAttribute('data-dispatch-id') || '';
       const qAct = queueBtn.getAttribute('data-queue-act') || '';
+      const expectedFp = queueBtn.getAttribute('data-queue-acct-fp') || '';
       if (did && qAct) {
-        void triggerQueuedTurnAction(did, qAct);
+        void triggerQueuedTurnAction(did, qAct, expectedFp);
       }
       return;
     }

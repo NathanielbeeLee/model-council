@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -2772,6 +2775,1010 @@ class CodexDispatchV23Tests(unittest.TestCase):
         finally:
             gate9.write_text("go\n", encoding="utf-8")
             p9.communicate(timeout=12)
+
+    def test_v471_p1_hardening_write_safety_targeted_bump_ceiling_and_wait(self) -> None:
+        conv_1 = "11111111-4711-4111-8111-111111111111"
+        conv_2 = "22222222-4711-4222-8222-222222222222"
+        conv_3 = "33333333-4711-4333-8333-333333333333"
+        codex_home = self.td / "v471_codex_home"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        auth_file = codex_home / "auth.json"
+        auth_file.write_text('{"account":"acct_a"}\n', encoding="utf-8")
+
+        real_repo = self.td / "v471_real_repo"
+        real_repo.mkdir(parents=True, exist_ok=True)
+        stale_cwd = self.td / "v471_stale_cwd"
+        stale_cwd.mkdir(parents=True, exist_ok=True)
+        gates_dir = self.td / "v471_gates"
+        gates_dir.mkdir(parents=True, exist_ok=True)
+        rpc_log = self.td / "v471_rpc_log.jsonl"
+
+        fake_codex = self.td / "fake_codex_v471.py"
+        fake_codex.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, os, sys, time
+                from pathlib import Path
+
+                if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+                    print("codex-cli 0.177.1")
+                    sys.exit(0)
+
+                scenario = os.environ.get("V471_SCENARIO", "ok").strip()
+                gate_path = os.environ.get("V471_WAIT_GATE", "").strip()
+                log_path = {str(rpc_log)!r}
+                real_repo = {str(real_repo)!r}
+
+                def rec(method, params):
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({{"scenario": scenario, "method": method, "params": params}}, ensure_ascii=False) + "\\n")
+
+                def read_acct():
+                    ch = os.environ.get("CODEX_HOME", "")
+                    if ch:
+                        af = Path(ch) / "auth.json"
+                        if af.is_file():
+                            try:
+                                return str(json.loads(af.read_text(encoding="utf-8")).get("account") or "acct_a")
+                            except Exception:
+                                pass
+                    return "acct_a"
+
+                def send(obj):
+                    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+                    sys.stdout.flush()
+
+                tseq = 1
+                for raw in sys.stdin:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    msg = json.loads(raw)
+                    mid = msg.get("id")
+                    meth = msg.get("method")
+                    params = msg.get("params") or {{}}
+                    if mid is None:
+                        continue
+                    acct = read_acct()
+                    if meth == "initialize":
+                        send({{"id": mid, "result": {{"serverInfo": {{"name": "fake-v471"}}}}}})
+                    elif meth == "account/read":
+                        email = "a@example.com" if acct == "acct_a" else "b@example.com"
+                        send({{"id": mid, "result": {{"account": {{"email": email, "planType": "team"}}}}}})
+                    elif meth == "account/rateLimits/read":
+                        used = 100 if scenario == "preflight_exhausted" else 10
+                        send({{
+                            "id": mid,
+                            "result": {{
+                                "ordinaryUsageAllowed": used < 100,
+                                "rateLimits": {{
+                                    "limitId": "codex",
+                                    "primary": {{"usedPercent": used, "windowDurationMins": 300, "resetsAt": int(time.time()) + 3600}},
+                                    "secondary": {{"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": int(time.time()) + 86400}},
+                                }},
+                            }},
+                        }})
+                    elif meth == "model/list":
+                        send({{"id": mid, "result": {{"data": [{{"id": "gpt-6.3-astra", "supportedReasoningEfforts": ["high"]}}]}}}})
+                    elif meth == "thread/start":
+                        rec(meth, params)
+                        tid = f"01a27100-0000-7000-8000-{{os.getpid() % 100000:05d}}{{tseq:07d}}"
+                        tseq += 1
+                        send({{"id": mid, "result": {{"thread": {{"id": tid}}}}}})
+                    elif meth == "thread/read":
+                        rec(meth, params)
+                        cwd_val = "" if scenario == "no_thread_cwd" else real_repo
+                        send({{"id": mid, "result": {{"thread": {{"id": params.get("threadId"), "cwd": cwd_val}}}}}})
+                    elif meth == "thread/resume":
+                        rec(meth, params)
+                        send({{"id": mid, "result": {{"thread": {{"id": params.get("threadId")}}}}}})
+                    elif meth == "thread/name/set":
+                        send({{"id": mid, "result": {{}}}})
+                    elif meth == "turn/start":
+                        rec(meth, params)
+                        if scenario == "drop_on_turn_start":
+                            sys.exit(0)
+                        if scenario == "truncated_json_on_turn_start":
+                            sys.stdout.write('{{"id": ' + str(mid) + ', "result": {{"turn": ')
+                            sys.stdout.flush()
+                            sys.exit(0)
+                        tid = params["threadId"]
+                        send({{"id": mid, "result": {{"turn": {{"id": "turn-1"}}}}}})
+                        if gate_path:
+                            gp = Path(gate_path)
+                            deadline = time.time() + 18.0
+                            while not gp.exists() and time.time() < deadline:
+                                time.sleep(0.05)
+                        send({{"method": "item/completed", "params": {{"threadId": tid, "turnId": "turn-1", "item": {{"type": "agentMessage", "phase": "final_answer", "text": f"V471_OK_{{acct}}"}}}}}})
+                        send({{"method": "turn/completed", "params": {{"threadId": tid, "turn": {{"id": "turn-1", "status": "completed"}}}}}})
+                    else:
+                        send({{"id": mid, "result": {{}}}})
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        def run_cli(argv: list[str], *, conv: str = conv_1, scenario: str = "ok", cwd: Path | None = None):
+            env = self._subproc_env(
+                CODEX_CLI_PATH=str(fake_codex),
+                CODEX_HOME=str(codex_home),
+                ANTIGRAVITY_CONVERSATION_ID=conv,
+                V471_SCENARIO=scenario,
+            )
+            return subprocess.run(
+                [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), *argv],
+                cwd=str(cwd or self.td),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+
+        # 1) P1-01: workspace-write turn/start transport drop -> start_uncertain=True & write_retry_risk=True
+        #    AND retry chain D1 (uncertain write) -> D2 (pre-flight quota fail) -> D3 still inherits write_retry_risk!
+        r_d1 = run_cli(["run", "-C", str(real_repo), "-s", "workspace-write", "修改关键配置"], scenario="drop_on_turn_start")
+        self.assertNotEqual(r_d1.returncode, cd.EXIT_OK, r_d1.stdout + r_d1.stderr)
+        self.assertIn("history_saved: true", r_d1.stdout)
+        self.assertIn("--allow-write-retry", r_d1.stdout, "Uncertain turn/start retry_hint must include --allow-write-retry")
+        d1_did = re.search(r"^dispatch_id:\s*(\S+)", r_d1.stdout, re.MULTILINE).group(1)
+
+        recs_1 = [json.loads(l) for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_d1 = next(r for r in recs_1 if r.get("dispatch_id") == d1_did)
+        self.assertFalse(rec_d1.get("turn_started"))
+        self.assertTrue(rec_d1.get("start_uncertain"))
+        self.assertTrue(rec_d1.get("write_retry_risk"))
+
+        r_d1_blocked = run_cli(["retry", "--dispatch-id", d1_did, "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_d1_blocked.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_d1_blocked.stderr)
+
+        # Retry D1 with --allow-write-retry, fail at pre-flight quota -> D2 must STILL inherit write_retry_risk=True!
+        r_d2 = run_cli(
+            ["retry", "--dispatch-id", d1_did, "--conversation", conv_1, "--allow-write-retry"],
+            scenario="preflight_exhausted",
+        )
+        self.assertEqual(r_d2.returncode, cd.EXIT_QUOTA_EXHAUSTED, r_d2.stdout + r_d2.stderr)
+        self.assertIn("--allow-write-retry", r_d2.stdout, "Inherited write_retry_risk must preserve --allow-write-retry in hint")
+        d2_did = re.search(r"^dispatch_id:\s*(\S+)", r_d2.stdout, re.MULTILINE).group(1)
+        recs_2 = [json.loads(l) for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_d2 = next(r for r in recs_2 if r.get("dispatch_id") == d2_did)
+        self.assertFalse(rec_d2.get("turn_started"))
+        self.assertFalse(rec_d2.get("start_uncertain"))
+        self.assertTrue(rec_d2.get("write_retry_risk"), "D2 must inherit write_retry_risk from D1")
+
+        # Retrying D2 without --allow-write-retry MUST still be blocked!
+        r_d2_blocked = run_cli(["retry", "--dispatch-id", d2_did, "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_d2_blocked.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_d2_blocked.stderr)
+
+        # Retrying D2 with --allow-write-retry succeeds AND injects cautious workspace-check prefix into prompt!
+        rpc_log.unlink(missing_ok=True)
+        r_d3 = run_cli(["retry", "--dispatch-id", d2_did, "--conversation", conv_1, "--allow-write-retry"], scenario="ok")
+        self.assertEqual(r_d3.returncode, cd.EXIT_OK, r_d3.stdout + r_d3.stderr)
+        rpcs_d3 = [json.loads(l) for l in rpc_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        turn_starts_d3 = [x for x in rpcs_d3 if x["method"] == "turn/start"]
+        self.assertEqual(len(turn_starts_d3), 1)
+        sent_text_d3 = json.dumps(turn_starts_d3[0]["params"], ensure_ascii=False)
+        self.assertIn("工作区", sent_text_d3, "Inherited write-risk retry must include workspace check warning in prompt")
+
+        # 2) P1-02: resume pre-turn failure without -C does NOT poison workdir; deleted stale cwd does NOT block retry;
+        #    legacy poisoned resume record is untrusted; fresh write retry without trusted workdir is refused!
+        r_wd_ok = run_cli(["discuss", "-C", str(real_repo), "建立目录基线"], scenario="ok")
+        self.assertEqual(r_wd_ok.returncode, cd.EXIT_OK, r_wd_ok.stdout + r_wd_ok.stderr)
+        tid_wd = re.search(r"^session_id:\s*(\S+)", r_wd_ok.stdout, re.MULTILINE).group(1)
+
+        r_res_pre = run_cli(
+            ["resume", "--session", tid_wd, "续接但额度满"],
+            scenario="preflight_exhausted",
+            cwd=stale_cwd,
+        )
+        self.assertEqual(r_res_pre.returncode, cd.EXIT_QUOTA_EXHAUSTED, r_res_pre.stdout + r_res_pre.stderr)
+        res_pre_did = re.search(r"^dispatch_id:\s*(\S+)", r_res_pre.stdout, re.MULTILINE).group(1)
+        recs_wd = [json.loads(l) for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_res_pre = next(r for r in recs_wd if r.get("dispatch_id") == res_pre_did)
+        self.assertEqual(
+            rec_res_pre.get("workdir"),
+            str(real_repo.resolve()),
+            "Tracked resume pre-turn failure must inherit history workdir (real_repo), never caller stale_cwd",
+        )
+        self.assertEqual(rec_res_pre.get("workdir_source"), "history")
+
+        # Untracked resume without -C failing at pre-flight must record empty workdir + workdir_verified=False!
+        untracked_sid = "01a27100-dddd-7000-8000-000000000055"
+        r_res_untr = run_cli(
+            ["resume", "--session", untracked_sid, "--allow-untracked-resume", "未跟踪续接但额度满"],
+            scenario="preflight_exhausted",
+            cwd=stale_cwd,
+        )
+        self.assertEqual(r_res_untr.returncode, cd.EXIT_QUOTA_EXHAUSTED, r_res_untr.stdout + r_res_untr.stderr)
+        res_untr_did = re.search(r"^dispatch_id:\s*(\S+)", r_res_untr.stdout, re.MULTILINE).group(1)
+        recs_wd2 = [json.loads(l) for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_res_untr = next(r for r in recs_wd2 if r.get("dispatch_id") == res_untr_did)
+        self.assertEqual(rec_res_untr.get("workdir"), "", "Unverified resume pre-turn failure must not record caller stale_cwd")
+        self.assertFalse(rec_res_untr.get("workdir_verified"))
+
+        # Remove stale_cwd completely; retrying BOTH res_pre_did and res_untr_did must still reach thread/read & succeed!
+        shutil.rmtree(stale_cwd)
+        rpc_log.unlink(missing_ok=True)
+        r_res_ret = run_cli(["retry", "--dispatch-id", res_pre_did, "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_res_ret.returncode, cd.EXIT_OK, r_res_ret.stdout + r_res_ret.stderr)
+        r_res_untr_ret = run_cli(["retry", "--dispatch-id", res_untr_did, "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_res_untr_ret.returncode, cd.EXIT_OK, r_res_untr_ret.stdout + r_res_untr_ret.stderr)
+        rpcs_wd = [json.loads(l) for l in rpc_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        self.assertTrue(any(x["method"] == "thread/read" for x in rpcs_wd))
+
+        # Legacy poisoned failed resume record (no workdir_source, workdir_verified=True) is NOT trusted
+        legacy_poison_resume = {
+            "mode": "resume",
+            "status": "quota_exhausted",
+            "workdir": str(self.td / "nonexistent_dir_xyz"),
+            "workdir_verified": True,
+        }
+        self.assertFalse(cd._record_has_trusted_workdir(legacy_poison_resume))
+
+        # Fresh write-mode record without trusted workdir must refuse retry
+        cd.append_history_record(
+            {
+                "ts": time.time(),
+                "dispatch_id": "did-untrusted-write-wd",
+                "mode": "run",
+                "phase": "编码协同",
+                "status": "quota_exhausted",
+                "turn_started": False,
+                "session_id": "quota-blocked-untrustedwd",
+                "root_session_id": "quota-blocked-untrustedwd",
+                "agy_conversation_id": conv_1,
+                "sandbox": "workspace-write",
+                "workdir": "",
+                "workdir_verified": False,
+                "prompt": "write something",
+                "response": "",
+            }
+        )
+        r_untrusted_w = run_cli(["retry", "--dispatch-id", "did-untrusted-write-wd", "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_untrusted_w.returncode, cd.EXIT_USAGE)
+        self.assertIn("could not verify original workspace directory", r_untrusted_w.stderr)
+
+        # 3) P1-03: Post-lock retry idempotency (already_superseded) & superseded_by_write_risk
+        # Append a failed turn F1 on a fresh root
+        cd.append_history_record(
+            {
+                "ts": time.time() - 5,
+                "dispatch_id": "did-race-f1",
+                "mode": "discuss",
+                "phase": "立论对撞",
+                "status": "timeout",
+                "turn_started": False,
+                "session_id": "01a27100-aaaa-7000-8000-000000000099",
+                "root_session_id": "01a27100-aaaa-7000-8000-000000000099",
+                "agy_conversation_id": conv_2,
+                "sandbox": "read-only",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "workdir_source": "explicit",
+                "prompt": "race test",
+                "response": "",
+            }
+        )
+        rpc_log.unlink(missing_ok=True)
+        # Hold conv_2 serial lock while spawning retry so pre-lock check passes, THEN write ok record before releasing lock!
+        with cd.serial_dispatch_lock(timeout_sec=5.0, dispatch_id="holder", phase="test", agy_conv_id=conv_2):
+            p_race = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "council_dispatch.py"),
+                    "retry",
+                    "--dispatch-id",
+                    "did-race-f1",
+                    "--conversation",
+                    conv_2,
+                    "--lock-timeout",
+                    "6",
+                ],
+                cwd=str(self.td),
+                env=self._subproc_env(
+                    CODEX_CLI_PATH=str(fake_codex),
+                    CODEX_HOME=str(codex_home),
+                    ANTIGRAVITY_CONVERSATION_ID=conv_2,
+                    V471_SCENARIO="ok",
+                ),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            time.sleep(0.45)  # allow subprocess to pass pre-lock check and block on serial_dispatch_lock
+            cd.append_history_record(
+                {
+                    "ts": time.time(),
+                    "dispatch_id": "did-race-ok-winner",
+                    "mode": "resume",
+                    "phase": "立论对撞",
+                    "status": "ok",
+                    "turn_started": True,
+                    "session_id": "01a27100-aaaa-7000-8000-000000000099",
+                    "root_session_id": "01a27100-aaaa-7000-8000-000000000099",
+                    "agy_conversation_id": conv_2,
+                    "sandbox": "read-only",
+                    "workdir": str(real_repo),
+                    "workdir_verified": True,
+                    "workdir_source": "explicit",
+                    "prompt": "race test",
+                    "response": "already done",
+                }
+            )
+        out_race, err_race = p_race.communicate(timeout=12)
+        self.assertEqual(p_race.returncode, cd.EXIT_USAGE, out_race + err_race)
+        self.assertIn("status=already_superseded", out_race)
+        self.assertIn("superseded_by_dispatch_id: did-race-ok-winner", out_race)
+        self.assertFalse(rpc_log.exists(), "Post-lock superseded retry must abort BEFORE invoking Codex")
+
+        # superseded_by_write_risk: retrying older pre-flight write failure after a later started write failure is blocked
+        cd.append_history_record(
+            {
+                "ts": time.time() - 4,
+                "dispatch_id": "did-wr-old",
+                "mode": "run",
+                "phase": "编码协同",
+                "status": "quota_exhausted",
+                "turn_started": False,
+                "write_retry_risk": False,
+                "session_id": "01a27100-bbbb-7000-8000-000000000088",
+                "root_session_id": "01a27100-bbbb-7000-8000-000000000088",
+                "agy_conversation_id": conv_2,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "workdir_source": "explicit",
+                "prompt": "edit x",
+                "response": "",
+            }
+        )
+        cd.append_history_record(
+            {
+                "ts": time.time() - 2,
+                "dispatch_id": "did-wr-later",
+                "mode": "resume",
+                "phase": "编码协同",
+                "status": "timeout",
+                "turn_started": True,
+                "write_retry_risk": True,
+                "retried_from_dispatch_id": "did-wr-old",
+                "session_id": "01a27100-bbbb-7000-8000-000000000088",
+                "root_session_id": "01a27100-bbbb-7000-8000-000000000088",
+                "agy_conversation_id": conv_2,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "workdir_source": "explicit",
+                "prompt": "edit x",
+                "response": "",
+            }
+        )
+        r_sup_wr = run_cli(["retry", "--dispatch-id", "did-wr-old", "--conversation", conv_2], conv=conv_2)
+        self.assertEqual(r_sup_wr.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_sup_wr.stderr)
+        self.assertIn("did-wr-later", r_sup_wr.stderr)
+
+        # 4) P1-04 + P1-05 + P1-07: 3-conv targeted bump_and_start JSON .req (NO slot stealing to Conv 2!),
+        #    slot_acquired & queue_protocol=2 assertions, and reason: queue_timeout emission!
+        def wait_active(cid: str, pred, timeout_s: float = 10.0) -> dict[str, Any]:
+            af = cd.active_file_for_conversation(cid)
+            deadline = time.monotonic() + timeout_s
+            last = None
+            while time.monotonic() < deadline:
+                if af.is_file():
+                    try:
+                        obj = json.loads(af.read_text(encoding="utf-8"))
+                        last = obj
+                        if pred(obj):
+                            return obj
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            self.fail(f"Timed out waiting for active state on {cid}; last={last}")
+
+        def spawn_v471(cid: str, prompt: str, *, gate: Path | None = None, extra: list[str] | None = None):
+            env = self._subproc_env(
+                CODEX_CLI_PATH=str(fake_codex),
+                CODEX_HOME=str(codex_home),
+                ANTIGRAVITY_CONVERSATION_ID=cid,
+                V471_SCENARIO="ok",
+            )
+            if gate is not None:
+                env["V471_WAIT_GATE"] = str(gate)
+            return subprocess.Popen(
+                [sys.executable, str(SCRIPT_DIR / "council_dispatch.py"), "discuss", "-C", str(real_repo), *(extra or []), prompt],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+
+        gate1 = gates_dir / "g1.go"
+        gate3 = gates_dir / "g3.go"
+        p1 = spawn_v471(conv_1, "Conv 1 holds slot 0", gate=gate1)
+        try:
+            a1 = wait_active(conv_1, lambda o: o.get("state") == "reasoning")
+            self.assertIs(a1.get("slot_acquired"), True)
+            self.assertEqual(a1.get("queue_protocol"), 2)
+            fp_a = str(a1.get("account_fp") or "")
+            self.assertTrue(fp_a)
+
+            # Fast-fail queue timeout emits `reason: queue_timeout`
+            r_qto = run_cli(
+                ["discuss", "-C", str(real_repo), "--queue-timeout", "0", "fast queue timeout"],
+                conv=conv_2,
+            )
+            self.assertEqual(r_qto.returncode, cd.EXIT_LOCK_BUSY, r_qto.stdout + r_qto.stderr)
+            self.assertIn("reason: queue_timeout", r_qto.stdout)
+
+            p2 = spawn_v471(conv_2, "Conv 2 queued first (must NOT steal Conv 3's bump!)")
+            p3 = spawn_v471(conv_3, "Conv 3 targeted bump_and_start", gate=gate3)
+            try:
+                a2 = wait_active(conv_2, lambda o: o.get("state") == "queued")
+                a3 = wait_active(conv_3, lambda o: o.get("state") == "queued")
+                self.assertIs(a2.get("slot_acquired"), False)
+                self.assertIs(a3.get("slot_acquired"), False)
+                self.assertEqual(a3.get("queue_protocol"), 2)
+                did3 = str(a3["dispatch_id"])
+
+                # Send targeted JSON bump_and_start specifically to Conv 3!
+                req_path = cd.bypass_request_file_for_dispatch(did3)
+                req_path.write_text(
+                    json.dumps(
+                        {"action": "bump_and_start", "account_fp": fp_a, "dispatch_id": did3, "ts": int(time.time() * 1000)}
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                a3_run = wait_active(conv_3, lambda o: o.get("state") == "reasoning")
+                self.assertIs(a3_run.get("slot_acquired"), True)
+                self.assertEqual(
+                    cd.get_account_concurrency_limit(cd.load_settings(), fp_a),
+                    2,
+                    "Targeted bump_and_start must atomically bump limit from 1 -> 2 inside gate",
+                )
+                # Give Conv 2 several poll ticks: Conv 2 MUST remain queued (2/2)!
+                time.sleep(0.7)
+                a2_still = json.loads(cd.active_file_for_conversation(conv_2).read_text(encoding="utf-8"))
+                self.assertEqual(a2_still.get("state"), "queued", "Conv 2 must NOT steal the slot bumped for Conv 3")
+                self.assertEqual(a2_still.get("queue_active_count"), 2)
+                self.assertEqual(a2_still.get("queue_limit"), 2)
+
+                # Release Conv 3 -> Conv 2 automatically wakes up and completes!
+                gate3.write_text("go\n", encoding="utf-8")
+                out3, err3 = p3.communicate(timeout=12)
+                self.assertEqual(p3.returncode, cd.EXIT_OK, out3 + err3)
+                out2, err2 = p2.communicate(timeout=12)
+                self.assertEqual(p2.returncode, cd.EXIT_OK, out2 + err2)
+                self.assertIn("V471_OK_acct_a", out2)
+            finally:
+                gate3.write_text("go\n", encoding="utf-8")
+                for proc in (p2, p3):
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate(timeout=5)
+        finally:
+            gate1.write_text("go\n", encoding="utf-8")
+            p1.communicate(timeout=12)
+
+        # 5) P1-06 & P1-04 unit checks: hard 6-slot ceiling (no lockless 7th handle, no settings mutation)
+        #    AND concurrent manual settings raise (1 -> 4) is NOT downgraded by bump_and_start!
+        fp_ceil = "fp_v471_ceil"
+        cd.save_settings({"set_account_concurrency": (fp_ceil, 4)})
+        slot0, _, _, _ = cd.try_acquire_account_slot(fp_ceil, "d-s0")
+        self.assertIsNotNone(slot0)
+        try:
+            # With limit already manually raised to 4, bump_and_start when 1 slot is occupied must NOT downgrade 4 -> 2!
+            slot1, act1, lim1, rsn1 = cd.try_acquire_account_slot(
+                fp_ceil, "d-s1", action="bump_and_start"
+            )
+            self.assertIsNotNone(slot1)
+            self.assertEqual(lim1, 4, "bump_and_start must NEVER downgrade an existing higher limit")
+            self.assertEqual(cd.get_account_concurrency_limit(cd.load_settings(), fp_ceil), 4)
+            # Occupy remaining 4 slots (total 6/6) via bypass_once
+            held_slots = [slot0, slot1]
+            try:
+                for idx in range(2, 6):
+                    sh, _, _, _ = cd.try_acquire_account_slot(
+                        fp_ceil, f"d-s{idx}", action="bypass_once"
+                    )
+                    self.assertIsNotNone(sh)
+                    self.assertIsInstance(sh.get("fd"), int, "Every acquired slot must hold a real OS file lock")
+                    held_slots.append(sh)
+                # 7th slot MUST be rejected with ceiling_full for BOTH bypass_once and bump_and_start!
+                s7_byp, act7_byp, _, rsn7_byp = cd.try_acquire_account_slot(
+                    fp_ceil, "d-s7-byp", action="bypass_once"
+                )
+                self.assertIsNone(s7_byp)
+                self.assertEqual(act7_byp, 6)
+                self.assertEqual(rsn7_byp, "ceiling_full")
+
+                s7_bmp, act7_bmp, _, rsn7_bmp = cd.try_acquire_account_slot(
+                    fp_ceil, "d-s7-bmp", action="bump_and_start"
+                )
+                self.assertIsNone(s7_bmp)
+                self.assertEqual(act7_bmp, 6)
+                self.assertEqual(rsn7_bmp, "ceiling_full")
+                self.assertEqual(
+                    cd.get_account_concurrency_limit(cd.load_settings(), fp_ceil),
+                    4,
+                    "ceiling_full bump_and_start must not mutate saved settings",
+                )
+            finally:
+                for sh in held_slots[1:]:
+                    cd.release_account_slot(sh)
+        finally:
+            cd.release_account_slot(slot0)
+
+        # 6) P2: cmd_wait locks first observed tracked_did and excludes queued wait from default execution budget
+        wait_conv = "44444444-4711-4444-8444-444444444444"
+        wait_af = cd.active_file_for_conversation(wait_conv)
+        wait_af.parent.mkdir(parents=True, exist_ok=True)
+        wait_af.write_text(
+            json.dumps(
+                {
+                    "dispatch_id": "did-wait-tracked",
+                    "pid": os.getpid(),
+                    "mode": "discuss",
+                    "state": "queued",
+                    "sandbox": "read-only",
+                    "agy_conversation_id": wait_conv,
+                    "started_at": time.time() - 5,
+                    "updated_at": time.time(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Simulate queued -> running -> completed transition in a background thread
+        def _finish_wait_turn():
+            time.sleep(0.25)
+            wait_af.write_text(
+                json.dumps(
+                    {
+                        "dispatch_id": "did-wait-tracked",
+                        "pid": os.getpid(),
+                        "mode": "discuss",
+                        "state": "reasoning",
+                        "sandbox": "read-only",
+                        "agy_conversation_id": wait_conv,
+                        "started_at": time.time(),
+                        "updated_at": time.time(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            time.sleep(0.25)
+            cd.append_history_record(
+                {
+                    "ts": time.time(),
+                    "dispatch_id": "did-wait-tracked",
+                    "mode": "discuss",
+                    "phase": "立论对撞",
+                    "status": "ok",
+                    "turn_started": True,
+                    "session_id": "01a27100-cccc-7000-8000-000000000077",
+                    "root_session_id": "01a27100-cccc-7000-8000-000000000077",
+                    "agy_conversation_id": wait_conv,
+                    "sandbox": "read-only",
+                    "prompt": "wait test",
+                    "response": "WAIT_TRACKED_OK",
+                }
+            )
+            try:
+                wait_af.unlink()
+            except OSError:
+                pass
+
+        t_wait = threading.Thread(target=_finish_wait_turn, daemon=True)
+        t_wait.start()
+        try:
+            # No --dispatch-id and no --timeout: cmd_wait locks onto did-wait-tracked and uses default budget excluding queued time
+            r_wait_auto = run_cli(["wait", "--conversation", wait_conv], conv=wait_conv)
+            self.assertEqual(r_wait_auto.returncode, cd.EXIT_OK, r_wait_auto.stdout + r_wait_auto.stderr)
+            self.assertIn("dispatch_id: did-wait-tracked", r_wait_auto.stdout)
+            self.assertIn("WAIT_TRACKED_OK", r_wait_auto.stdout)
+        finally:
+            t_wait.join(timeout=5)
+            wait_af.unlink(missing_ok=True)
+
+        # 7) Post-review P0-01/P0-02, P1-01..P1-04 & P2-01..P2-03 regressions
+        # P0-01: Legacy v4.7.0 retry chain (started write timeout -> legacy quota_exhausted) must require --allow-write-retry!
+        leg_sid = "01a27100-eeee-7000-8000-000000000011"
+        cd.append_history_record(
+            {
+                "ts": time.time() - 20,
+                "dispatch_id": "did-p01-leg1",
+                "mode": "run",
+                "phase": "编码协同",
+                "status": "timeout",
+                "turn_started": True,
+                "session_id": leg_sid,
+                "root_session_id": leg_sid,
+                "agy_conversation_id": conv_1,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "prompt": "legacy write edit",
+                "response": "",
+                "error": "timeout",
+            }
+        )
+        cd.append_history_record(
+            {
+                "ts": time.time() - 10,
+                "dispatch_id": "did-p01-leg2",
+                "mode": "resume",
+                "phase": "编码协同",
+                "status": "quota_exhausted",
+                "turn_started": False,
+                "retried_from_dispatch_id": "did-p01-leg1",
+                "session_id": leg_sid,
+                "root_session_id": leg_sid,
+                "agy_conversation_id": conv_1,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "prompt": "legacy write edit",
+                "response": "",
+                "error": "usageLimitExceeded",
+            }
+        )
+        r_p01_blk = run_cli(["retry", "--dispatch-id", "did-p01-leg2", "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_p01_blk.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_p01_blk.stderr)
+        rpc_log.unlink(missing_ok=True)
+        r_p01_ok = run_cli(["retry", "--dispatch-id", "did-p01-leg2", "--conversation", conv_1, "--allow-write-retry"], scenario="ok")
+        self.assertEqual(r_p01_ok.returncode, cd.EXIT_OK, r_p01_ok.stdout + r_p01_ok.stderr)
+        p01_rpcs = [json.loads(l) for l in rpc_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        p01_ts = [x for x in p01_rpcs if x["method"] == "turn/start"]
+        self.assertEqual(len(p01_ts), 1)
+        self.assertIn("工作区", json.dumps(p01_ts[0]["params"], ensure_ascii=False))
+
+        # P0-02a: Truncated JSON on turn/start is caught as start_uncertain=True, write_retry_risk=True
+        r_trunc = run_cli(
+            ["run", "-C", str(real_repo), "-s", "workspace-write", "截断JSON写入"],
+            scenario="truncated_json_on_turn_start",
+        )
+        self.assertNotEqual(r_trunc.returncode, cd.EXIT_OK)
+        self.assertIn("--allow-write-retry", r_trunc.stdout)
+        trunc_did = re.search(r"^dispatch_id:\s*(\S+)", r_trunc.stdout, re.MULTILINE).group(1)
+        recs_tr = [json.loads(l) for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_tr = next(r for r in recs_tr if r.get("dispatch_id") == trunc_did)
+        self.assertTrue(rec_tr.get("start_uncertain"))
+        self.assertTrue(rec_tr.get("write_retry_risk"))
+        r_trunc_blk = run_cli(["retry", "--dispatch-id", trunc_did, "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_trunc_blk.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_trunc_blk.stderr)
+
+        # P0-02b: Write retry completes turn/start but append_history_record fails -> detached recover-*.json blocks replay of D1!
+        p02_sid = "01a27100-eeee-7000-8000-000000000022"
+        cd.append_history_record(
+            {
+                "ts": time.time() - 5,
+                "dispatch_id": "did-p02-unstarted",
+                "mode": "run",
+                "phase": "编码协同",
+                "status": "quota_exhausted",
+                "turn_started": False,
+                "start_uncertain": False,
+                "write_retry_risk": False,
+                "session_id": p02_sid,
+                "root_session_id": p02_sid,
+                "agy_conversation_id": conv_1,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "workdir_source": "explicit",
+                "prompt": "do write once",
+                "response": "",
+            }
+        )
+        p_cli = cd.build_parser()
+        args_p02 = p_cli.parse_args(["retry", "--dispatch-id", "did-p02-unstarted", "--conversation", conv_1])
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CODEX_CLI_PATH": str(fake_codex),
+                "CODEX_HOME": str(codex_home),
+                "ANTIGRAVITY_CONVERSATION_ID": conv_1,
+                "V471_SCENARIO": "ok",
+            },
+            clear=False,
+        ), mock.patch.object(cd, "append_history_record", return_value=False):
+            buf_p02 = io.StringIO()
+            with contextlib.redirect_stdout(buf_p02):
+                rc_p02 = cd.cmd_retry(args_p02)
+        self.assertEqual(rc_p02, cd.EXIT_OK, buf_p02.getvalue())
+        self.assertIn("history_saved: false", buf_p02.getvalue())
+        # Now retrying did-p02-unstarted MUST hit already_superseded via the detached recovery snapshot!
+        r_p02_replay = run_cli(["retry", "--dispatch-id", "did-p02-unstarted", "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_p02_replay.returncode, cd.EXIT_USAGE)
+        self.assertIn("status=already_superseded", r_p02_replay.stdout)
+        # And even with --force alone, P1-01 requires --allow-write-retry because the later completed turn was writable!
+        r_p02_force = run_cli(["retry", "--dispatch-id", "did-p02-unstarted", "--conversation", conv_1, "--force"], scenario="ok")
+        self.assertEqual(r_p02_force.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_p02_force.stderr)
+
+        # P1-01: Concurrent retry of already-risky D1 after later write-active D2 MUST reject D1 even with --allow-write-retry!
+        p11_sid = "01a27100-eeee-7000-8000-000000000033"
+        cd.append_history_record(
+            {
+                "ts": time.time() - 8,
+                "dispatch_id": "did-p11-d1",
+                "mode": "run",
+                "phase": "编码协同",
+                "status": "timeout",
+                "turn_started": True,
+                "write_retry_risk": True,
+                "session_id": p11_sid,
+                "root_session_id": p11_sid,
+                "agy_conversation_id": conv_2,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "workdir_source": "explicit",
+                "prompt": "edit 1",
+                "response": "",
+            }
+        )
+        cd.append_history_record(
+            {
+                "ts": time.time() - 4,
+                "dispatch_id": "did-p11-d2",
+                "mode": "resume",
+                "phase": "编码协同",
+                "status": "timeout",
+                "turn_started": True,
+                "write_retry_risk": True,
+                "retried_from_dispatch_id": "did-p11-d1",
+                "session_id": p11_sid,
+                "root_session_id": p11_sid,
+                "agy_conversation_id": conv_2,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "workdir_source": "explicit",
+                "prompt": "edit 1",
+                "response": "",
+            }
+        )
+        r_p11 = run_cli(
+            ["retry", "--dispatch-id", "did-p11-d1", "--conversation", conv_2, "--allow-write-retry"],
+            conv=conv_2,
+        )
+        self.assertEqual(r_p11.returncode, cd.EXIT_USAGE)
+        self.assertIn("did-p11-d2", r_p11.stderr)
+
+        # P1-02: mode="at_least" inside save_settings never double-bumps 4 -> 5 even if gate initially saw 1!
+        fp_p12 = "fp_p12_race"
+        cd.save_settings({"set_account_concurrency": (fp_p12, 4)})
+        res_p12 = cd.save_settings(
+            {"bump_account_concurrency": {"account_fp": fp_p12, "min_limit": 2, "mode": "at_least"}}
+        )
+        self.assertEqual(cd.get_account_concurrency_limit(res_p12, fp_p12), 4)
+        self.assertEqual(cd.get_account_concurrency_limit(cd.load_settings(), fp_p12), 4)
+
+        # P1-03: Account switch at gate aborts bump_and_start without modifying Account A settings!
+        fp_p13 = "fp_p13_switch"
+        cd.save_settings({"set_account_concurrency": (fp_p13, 1)})
+        slot_p13_0, _, _, _ = cd.try_acquire_account_slot(fp_p13, "d-p13-0")
+        self.assertIsNotNone(slot_p13_0)
+        try:
+            with mock.patch.object(cd, "compute_codex_auth_sig", return_value="new-auth-sig-B"):
+                s_sw, _, _, rsn_sw = cd.try_acquire_account_slot(
+                    fp_p13, "d-p13-1", action="bump_and_start", expected_auth_sig="old-auth-sig-A"
+                )
+            self.assertIsNone(s_sw)
+            self.assertEqual(rsn_sw, "auth_switched")
+            self.assertEqual(
+                cd.get_account_concurrency_limit(cd.load_settings(), fp_p13),
+                1,
+                "P1-03: account switch at gate must NOT mutate old account settings",
+            )
+        finally:
+            cd.release_account_slot(slot_p13_0)
+
+        # P1-04: Unverified read-only resume succeeding does NOT poison workdir_verified for future write resumes!
+        unver_sid = "01a27100-eeee-7000-8000-000000000044"
+        r_ro_unver = run_cli(
+            ["resume", "--session", unver_sid, "--allow-untracked-resume", "只读无目录续接"],
+            scenario="no_thread_cwd",
+        )
+        self.assertEqual(r_ro_unver.returncode, cd.EXIT_OK, r_ro_unver.stdout + r_ro_unver.stderr)
+        ro_unver_did = re.search(r"^dispatch_id:\s*(\S+)", r_ro_unver.stdout, re.MULTILINE).group(1)
+        recs_u4 = [json.loads(l) for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_u4 = next(r for r in recs_u4 if r.get("dispatch_id") == ro_unver_did)
+        self.assertIs(rec_u4.get("workdir_verified"), False)
+        self.assertFalse(cd._record_has_trusted_workdir(rec_u4))
+        # Subsequent write-mode resume without -C must STILL be refused!
+        r_w_after_ro = run_cli(
+            ["resume", "--session", unver_sid, "-s", "workspace-write", "随后尝试写入"],
+            scenario="no_thread_cwd",
+        )
+        self.assertEqual(r_w_after_ro.returncode, cd.EXIT_ERROR)
+        self.assertIn("could not verify original workspace directory", r_w_after_ro.stderr)
+
+        # P2-02: Missing image attachment on workspace-write fails with start_uncertain=False & write_retry_risk=False
+        rpc_log.unlink(missing_ok=True)
+        r_img_miss = run_cli(
+            ["run", "-C", str(real_repo), "-s", "workspace-write", "--image", str(self.td / "no_such_img.png"), "带缺失图片"],
+            scenario="ok",
+        )
+        self.assertNotEqual(r_img_miss.returncode, cd.EXIT_OK)
+        img_did = re.search(r"^dispatch_id:\s*(\S+)", r_img_miss.stdout, re.MULTILINE).group(1)
+        recs_img = [json.loads(l) for l in cd.HISTORY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rec_img = next(r for r in recs_img if r.get("dispatch_id") == img_did)
+        self.assertFalse(rec_img.get("start_uncertain"))
+        self.assertFalse(rec_img.get("write_retry_risk"))
+        if rpc_log.exists():
+            img_rpcs = [json.loads(l) for l in rpc_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertFalse(any(x["method"] == "turn/start" for x in img_rpcs))
+
+        # P2-03: Unscoped find_live_active_turn_by_dispatch_id finds target even when another active file sorts earlier!
+        act_dir = cd.DATA_DIR / "active"
+        act_dir.mkdir(parents=True, exist_ok=True)
+        af_early = act_dir / "turn-0000000000000001.json"
+        af_late = act_dir / "turn-ffffffffffffffff.json"
+        af_early.write_text(
+            json.dumps({"dispatch_id": "did-sort-early", "pid": os.getpid(), "state": "reasoning"}),
+            encoding="utf-8",
+        )
+        af_late.write_text(
+            json.dumps({"dispatch_id": "did-sort-late", "pid": os.getpid(), "state": "reasoning"}),
+            encoding="utf-8",
+        )
+        try:
+            found_late = cd.find_live_active_turn_by_dispatch_id("did-sort-late", agy_conv_id=None)
+            self.assertIsNotNone(found_late)
+            self.assertEqual(found_late.get("dispatch_id"), "did-sort-late")
+        finally:
+            af_early.unlink(missing_ok=True)
+            af_late.unlink(missing_ok=True)
+
+        # 8) Round 2 review edge regressions:
+        # P0-01 R2: legacy quota_exhausted with missing_turn_id_in_start_response + child quota retry BOTH require confirm!
+        mt_sid = "01a27100-ffff-7000-8000-000000000066"
+        cd.append_history_record(
+            {
+                "ts": time.time() - 6,
+                "dispatch_id": "did-mt-1",
+                "mode": "run",
+                "phase": "编码协同",
+                "status": "quota_exhausted",
+                "turn_started": False,
+                "session_id": mt_sid,
+                "root_session_id": mt_sid,
+                "agy_conversation_id": conv_1,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "prompt": "edit missing tid",
+                "response": "",
+                "error": "missing_turn_id_in_start_response",
+            }
+        )
+        cd.append_history_record(
+            {
+                "ts": time.time() - 3,
+                "dispatch_id": "did-mt-2",
+                "mode": "resume",
+                "phase": "编码协同",
+                "status": "quota_exhausted",
+                "turn_started": False,
+                "retried_from_dispatch_id": "did-mt-1",
+                "session_id": mt_sid,
+                "root_session_id": mt_sid,
+                "agy_conversation_id": conv_1,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "prompt": "edit missing tid",
+                "response": "",
+                "error": "usageLimitExceeded",
+            }
+        )
+        r_mt_1 = run_cli(["retry", "--dispatch-id", "did-mt-1", "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_mt_1.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_mt_1.stderr)
+        r_mt_2 = run_cli(["retry", "--dispatch-id", "did-mt-2", "--conversation", conv_1], scenario="ok")
+        self.assertEqual(r_mt_2.returncode, cd.EXIT_USAGE)
+        self.assertIn("write_retry_confirm_required", r_mt_2.stderr)
+
+        # P0-02 R2: Double write failure leaving original guard snapshot with STILL-ALIVE (e.g. unreaped zombie) PID
+        # MUST be reclaimed under serial_dispatch_lock and block replay of original unstarted D1!
+        z_sid = "01a27100-ffff-7000-8000-000000000077"
+        cd.append_history_record(
+            {
+                "ts": time.time() - 5,
+                "dispatch_id": "did-z-orig",
+                "mode": "run",
+                "phase": "编码协同",
+                "status": "quota_exhausted",
+                "turn_started": False,
+                "start_uncertain": False,
+                "write_retry_risk": False,
+                "session_id": z_sid,
+                "root_session_id": z_sid,
+                "agy_conversation_id": conv_3,
+                "sandbox": "workspace-write",
+                "workdir": str(real_repo),
+                "workdir_verified": True,
+                "workdir_source": "explicit",
+                "prompt": "write zombie test",
+                "response": "",
+            }
+        )
+        # Spawn a real short child process and DO NOT wait() on it yet -> genuine unreaped zombie PID while retry runs!
+        z_proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"])
+        try:
+            time.sleep(0.15)  # child exits and becomes an unreaped zombie (os.kill(pid, 0) still succeeds on POSIX!)
+            z_snap = cd._recovery_snapshot_path("did-z-guard")
+            z_snap.write_text(
+                json.dumps(
+                    {
+                        "pid": z_proc.pid,
+                        "ts": time.time(),
+                        "record": {
+                            "ts": time.time(),
+                            "dispatch_id": "did-z-guard",
+                            "mode": "resume",
+                            "phase": "编码协同",
+                            "status": "error",
+                            "turn_started": False,
+                            "start_uncertain": True,
+                            "write_retry_risk": True,
+                            "retried_from_dispatch_id": "did-z-orig",
+                            "session_id": z_sid,
+                            "root_session_id": z_sid,
+                            "agy_conversation_id": conv_3,
+                            "sandbox": "workspace-write",
+                            "workdir": str(real_repo),
+                            "workdir_verified": True,
+                            "workdir_source": "explicit",
+                            "prompt": "write zombie test",
+                            "response": "",
+                            "error": "write_turn_unconfirmed_outcome",
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rpc_log.unlink(missing_ok=True)
+            r_z_blk = run_cli(["retry", "--dispatch-id", "did-z-orig", "--conversation", conv_3], conv=conv_3, scenario="ok")
+            self.assertEqual(r_z_blk.returncode, cd.EXIT_USAGE, r_z_blk.stdout + r_z_blk.stderr)
+            self.assertIn("did-z-guard", r_z_blk.stderr)
+            self.assertFalse(rpc_log.exists(), "Zombie guard snapshot reclaimed under serial lock must abort before Codex RPC")
+        finally:
+            z_proc.wait(timeout=5)
+            cd._recovery_snapshot_path("did-z-guard").unlink(missing_ok=True)
+
+        # P1-03 R2: Auth switch occurring while waiting on settings_file_lock must raise AuthSwitchedError and NOT mutate settings!
+        fp_p13_r2 = "fp_p13_r2_lock"
+        cd.save_settings({"set_account_concurrency": (fp_p13_r2, 1)})
+        slot_r2_0, _, _, _ = cd.try_acquire_account_slot(fp_p13_r2, "d-r2-0")
+        self.assertIsNotNone(slot_r2_0)
+        try:
+            # Simulate auth changing AFTER the two gate checks and RIGHT when save_settings acquires settings_file_lock!
+            sig_seq = iter(["sig-A", "sig-A", "sig-B"])
+            with mock.patch.object(cd, "compute_codex_auth_sig", side_effect=lambda: next(sig_seq, "sig-B")):
+                s_r2, _, _, rsn_r2 = cd.try_acquire_account_slot(
+                    fp_p13_r2, "d-r2-1", action="bump_and_start", expected_auth_sig="sig-A"
+                )
+            self.assertIsNone(s_r2)
+            self.assertEqual(rsn_r2, "auth_switched")
+            self.assertEqual(
+                cd.get_account_concurrency_limit(cd.load_settings(), fp_p13_r2),
+                1,
+                "P1-03 R2: auth switch while waiting on settings.lock must NOT modify old account limit",
+            )
+        finally:
+            cd.release_account_slot(slot_r2_0)
 
 
 if __name__ == "__main__":

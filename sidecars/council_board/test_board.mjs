@@ -2,7 +2,7 @@
  * Automated Node regression tests for ModelCouncil sidecars/council_board (v4.0.0).
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -35,6 +35,8 @@ const {
   resolveBoundConversationId,
   resolveLoopbackLsOrigin,
   runSessionCleanupAction,
+  sendConversationResumeNotification,
+  sliceSafeUtf16,
   triggerQuotaRefresh,
 } = await import('./main.mjs');
 await import('./app.js');
@@ -255,7 +257,7 @@ test('Active turn deduplication by dispatch_id, dead PID eviction in ETag, and c
   }
 });
 
-test('v3.0.0: Dual model/effort formatting, hidden lifecycle filtering, loopback security & 3-strike auto-sync', () => {
+test('v3.0.0: Dual model/effort formatting, hidden lifecycle filtering, loopback security & 3-strike auto-sync', async () => {
   assert.equal(formatModelWithEffort('Gemini 4 Carbon', 'high'), 'Gemini 4 Carbon · high');
   assert.equal(formatModelWithEffort('gpt-6.2-sol', ''), 'gpt-6.2-sol');
   assert.equal(formatModelWithEffort('', 'high', 'Gemini'), 'Gemini · high');
@@ -374,7 +376,7 @@ test('v3.0.0: Dual model/effort formatting, hidden lifecycle filtering, loopback
     );
     writeFileSync(paths.lockFile, `L pid=${process.pid} dispatch_id=d-cancel-guard\n`);
     assert.ok(readLockMetadataSafe(paths.lockFile).includes(`pid=${process.pid}`), 'Must read lock metadata past byte-0 Windows lock');
-    const cancelRes = cancelVerifiedActiveTurn({ dispatchId: 'd-cancel-guard' }, paths);
+    const cancelRes = await cancelVerifiedActiveTurn({ dispatchId: 'd-cancel-guard' }, paths);
     assert.equal(cancelRes.ok, false, 'Must refuse killing node test runner PID that is not codex_dispatch.py');
     assert.ok(cancelRes.error.includes('进程命令行校验未通过'), cancelRes.error);
   } finally {
@@ -596,7 +598,7 @@ test('v4.4: strict per-conversation isolation for sessions, active turns, ETags 
     assert.equal(badCleanup.ok, false);
     assert.ok(badCleanup.error.includes('不属于当前会话'), badCleanup.error);
 
-    const badCancel = cancelVerifiedActiveTurn(
+    const badCancel = await cancelVerifiedActiveTurn(
       { dispatchId: 'd-a-live', conversationId: convB, enforceConversationScope: true },
       paths
     );
@@ -1929,7 +1931,7 @@ test('v4.5.0 Post-Review P1-09 / P2-01 / P2-02 / P2-03 / P2-06 hardening asserti
     let alive = true;
     let forceKillCount = 0;
     const baseTicks = process.platform === 'win32' ? 28 : 8;
-    const cancelRes = cancelVerifiedActiveTurn(
+    const cancelRes = await cancelVerifiedActiveTurn(
       { dispatchId: 'did-cancelling-grace', conversationId: convA, enforceConversationScope: true },
       paths,
       () => alive,
@@ -2333,6 +2335,8 @@ test('v4.7.0: per-account concurrency snapshot, ETag invalidation, settings over
       mode: 'discuss',
       phase: '立论对撞',
       state: 'queued',
+      slot_acquired: false,
+      queue_protocol: 2,
       activity: '账号 a@example.com 并发已满（1/1），排队等待空槽位…',
       title: '排队中的主题 B',
       account_fp: 'fp_acct_a',
@@ -2423,49 +2427,61 @@ test('v4.7.0: per-account concurrency snapshot, ETag invalidation, settings over
     assert.equal(alreadyRunning.ok, true);
     assert.equal(alreadyRunning.alreadyStarted, true);
 
-    // bypass_once writes bypass-<did>.req without touching settings
+    // bypass_once writes atomic JSON bypass-<did>.req without touching settings
     const bypassRes = await handleQueuedTurnAction(
-      { action: 'bypass_once', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true },
+      {
+        action: 'bypass_once',
+        dispatchId: 'did-queue-b',
+        conversationId: convB,
+        expectedAccountFp: 'fp_acct_a',
+        enforceConversationScope: true,
+      },
       paths,
       pidCheck
     );
     assert.equal(bypassRes.ok, true);
+    assert.equal(bypassRes.queuedCmd, true);
     assert.equal(bypassRes.action, 'bypass_once');
     const bypassMarker = join(paths.activeDir, 'bypass-did-queue-b.req');
     assert.ok(existsSync(bypassMarker), 'bypass_once must create bypass-<did>.req marker');
+    const bypassReqJson = JSON.parse(readFileSync(bypassMarker, 'utf-8'));
+    assert.equal(bypassReqJson.action, 'bypass_once');
+    assert.equal(bypassReqJson.account_fp, 'fp_acct_a');
+    assert.equal(bypassReqJson.dispatch_id, 'did-queue-b');
     rmSync(bypassMarker, { force: true });
 
-    // bump_and_start calls updateSettings with bump_account_fp & min_limit = running + 1 (2)
-    const settingsUpdates = [];
+    // v4.7.1: bump_and_start delegates atomic bump+claim to the targeted queued Python process via JSON .req
     const bumpRes = await handleQueuedTurnAction(
-      { action: 'bump_and_start', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true },
-      paths,
-      pidCheck,
       {
-        updateSettings: async (p) => {
-          settingsUpdates.push(p);
-          return {
-            ok: true,
-            bumpedLimit: 2,
-            settings: { ...settings, account_concurrency: { ...settings.account_concurrency, [p.bump_account_fp]: 2 } },
-          };
-        },
-      }
+        action: 'bump_and_start',
+        dispatchId: 'did-queue-b',
+        conversationId: convB,
+        expectedAccountFp: 'fp_acct_a',
+        enforceConversationScope: true,
+      },
+      paths,
+      pidCheck
     );
     assert.equal(bumpRes.ok, true);
+    assert.equal(bumpRes.queuedCmd, true);
     assert.equal(bumpRes.action, 'bump_and_start');
-    assert.equal(bumpRes.newLimit, 2);
-    assert.equal(bumpRes.atMaxCeiling, false);
-    assert.deepEqual(settingsUpdates, [{ bump_account_fp: 'fp_acct_a', min_limit: 2 }]);
-    assert.ok(!existsSync(bypassMarker), 'Normal bump below ceiling should NOT need bypass marker');
+    assert.equal(bumpRes.accountFp, 'fp_acct_a');
+    assert.ok(existsSync(bypassMarker), 'bump_and_start must write targeted JSON .req for the queued process');
+    const bumpReqJson = JSON.parse(readFileSync(bypassMarker, 'utf-8'));
+    assert.equal(bumpReqJson.action, 'bump_and_start');
+    assert.equal(bumpReqJson.account_fp, 'fp_acct_a');
+    assert.equal(bumpReqJson.dispatch_id, 'did-queue-b');
+    rmSync(bypassMarker, { force: true });
 
-    // bump_and_start when observed running is already at ceiling (6) MUST ALSO write bypass marker!
+    // v4.7.1 P1-06: Hard 6-slot physical ceiling rejects BOTH bump_and_start and bypass_once without writing .req!
     writeLive(keyB, convB, {
       dispatch_id: 'did-queue-b',
       pid: 70002,
       mode: 'discuss',
       phase: '立论对撞',
       state: 'queued',
+      slot_acquired: false,
+      queue_protocol: 2,
       activity: '账号 a@example.com 并发已满（6/6），排队等待空槽位…',
       title: '排队中的主题 B',
       account_fp: 'fp_acct_a',
@@ -2480,21 +2496,23 @@ test('v4.7.0: per-account concurrency snapshot, ETag invalidation, settings over
       prompt: 'prompt B',
       partial_response: '',
     });
-    const ceilRes = await handleQueuedTurnAction(
+    const ceilBump = await handleQueuedTurnAction(
       { action: 'bump_and_start', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true },
       paths,
-      pidCheck,
-      {
-        updateSettings: async (p) => ({
-          ok: true,
-          bumpedLimit: 6,
-          settings: { ...settings, account_concurrency: { ...settings.account_concurrency, [p.bump_account_fp]: 6 } },
-        }),
-      }
+      pidCheck
     );
-    assert.equal(ceilRes.ok, true);
-    assert.equal(ceilRes.atMaxCeiling, true);
-    assert.ok(existsSync(bypassMarker), 'bump_and_start at ceiling=6 must also write bypass marker so queued turn starts immediately');
+    assert.equal(ceilBump.ok, false);
+    assert.equal(ceilBump.atMaxCeiling, true);
+    assert.ok(!existsSync(bypassMarker), 'bump_and_start at ceiling=6 must NOT write bypass marker');
+
+    const ceilBypass = await handleQueuedTurnAction(
+      { action: 'bypass_once', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true },
+      paths,
+      pidCheck
+    );
+    assert.equal(ceilBypass.ok, false);
+    assert.equal(ceilBypass.atMaxCeiling, true);
+    assert.ok(!existsSync(bypassMarker), 'bypass_once at ceiling=6 must NOT write bypass marker');
 
     // Direct unit check on computeConcurrencySnapshot with empty turns
     const emptySnap = computeConcurrencySnapshot([], settings, { account_fp: 'fp_acct_b', account_label: 'b@example.com' }, null);
@@ -2502,6 +2520,711 @@ test('v4.7.0: per-account concurrency snapshot, ETag invalidation, settings over
     assert.equal(emptySnap.totalQueued, 0);
     assert.equal(emptySnap.currentAccountLimit, 3);
     assert.equal(emptySnap.currentAccountHasOverride, true);
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+});
+
+test('v4.7.1: P1/P2 hardening (write safety, slot_acquired, queue protocol v2, CRLF/>140KB handoff, inflight race & unstarted rounds)', async () => {
+  const { EventEmitter } = await import('node:events');
+  const td = mkdtempSync(join(tmpdir(), 'mc-v471-hardening-'));
+  try {
+    const paths = resolveDataPaths(td);
+    mkdirSync(paths.activeDir, { recursive: true });
+    mkdirSync(paths.locksDir, { recursive: true });
+
+    const convA = '11111111-4710-4111-8111-111111111111';
+    const convB = '22222222-4710-4222-8222-222222222222';
+    const keyA = conversationScopeKey(convA);
+    const keyB = conversationScopeKey(convB);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1) P1-01 & P2: start_uncertain, inherited write_retry_risk, legacy fallback & unstarted round numbering
+    const rows = [
+      // Topic 1: start_uncertain on workspace-write -> counts as round 1 AND needsWriteConfirm=true
+      {
+        ts: nowSec - 100,
+        dispatch_id: 'did-w-uncertain',
+        mode: 'run',
+        phase: '编码协同',
+        status: 'timeout',
+        turn_started: false,
+        start_uncertain: true,
+        write_retry_risk: true,
+        session_id: '01a27000-1111-7000-8000-000000000001',
+        root_session_id: '01a27000-1111-7000-8000-000000000001',
+        agy_conversation_id: convA,
+        title: '[编码] 不确定启动写入',
+        sandbox: 'workspace-write',
+        prompt: 'apply patch',
+        response: '',
+        error: 'RPC timeout waiting for turn/start',
+      },
+      // Topic 2: inherited write_retry_risk on a pre-flight failed retry -> roundNumber=null AND needsWriteConfirm=true!
+      {
+        ts: nowSec - 90,
+        dispatch_id: 'did-w-orig',
+        mode: 'run',
+        phase: '编码协同',
+        status: 'timeout',
+        turn_started: true,
+        write_retry_risk: true,
+        session_id: '01a27000-2222-7000-8000-000000000002',
+        root_session_id: '01a27000-2222-7000-8000-000000000002',
+        agy_conversation_id: convA,
+        title: '[编码] 链式写入风险继承',
+        sandbox: 'workspace-write',
+        prompt: 'edit file',
+        response: '',
+        error: 'timeout',
+      },
+      {
+        ts: nowSec - 80,
+        dispatch_id: 'did-w-chain-preflight',
+        mode: 'resume',
+        phase: '编码协同',
+        status: 'timeout',
+        turn_started: false,
+        start_uncertain: false,
+        write_retry_risk: true,
+        retried_from_dispatch_id: 'did-w-orig',
+        session_id: '01a27000-2222-7000-8000-000000000002',
+        root_session_id: '01a27000-2222-7000-8000-000000000002',
+        agy_conversation_id: convA,
+        title: '[编码] 链式写入风险继承',
+        sandbox: 'workspace-write',
+        prompt: 'retry edit',
+        response: '',
+        error: 'queue wait timeout',
+      },
+      // Topic 3: Legacy workspace-write record without write_retry_risk/turn_started -> conservative needsWriteConfirm=true
+      {
+        ts: nowSec - 70,
+        dispatch_id: 'did-w-legacy',
+        mode: 'run',
+        phase: '编码协同',
+        status: 'error',
+        session_id: '01a27000-3333-7000-8000-000000000003',
+        root_session_id: '01a27000-3333-7000-8000-000000000003',
+        agy_conversation_id: convA,
+        title: '[编码] 旧版记录兜底',
+        sandbox: 'workspace-write',
+        prompt: 'legacy edit',
+        response: '',
+        error: 'connection dropped',
+      },
+      // Topic 4: Read-only pre-turn failures (queue timeout + startup error with turn_started: false) -> roundNumber=null
+      {
+        ts: nowSec - 60,
+        dispatch_id: 'did-ro-qtimeout',
+        mode: 'discuss',
+        phase: '立论对撞',
+        status: 'timeout',
+        reason: 'queue_timeout',
+        turn_started: false,
+        session_id: '01a27000-4444-7000-8000-000000000004',
+        root_session_id: '01a27000-4444-7000-8000-000000000004',
+        agy_conversation_id: convA,
+        title: '[研讨] 未启动轮次不编号',
+        sandbox: 'read-only',
+        prompt: 'discuss q1',
+        response: '',
+        error: 'queue wait timeout',
+      },
+      {
+        ts: nowSec - 50,
+        dispatch_id: 'did-ro-startfail',
+        mode: 'discuss',
+        phase: '立论对撞',
+        status: 'error',
+        turn_started: false,
+        session_id: '01a27000-4444-7000-8000-000000000004',
+        root_session_id: '01a27000-4444-7000-8000-000000000004',
+        agy_conversation_id: convA,
+        title: '[研讨] 未启动轮次不编号',
+        sandbox: 'read-only',
+        prompt: 'discuss q2',
+        response: '',
+        error: 'app-server failed to start',
+      },
+    ];
+    writeFileSync(paths.historyFile, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf-8');
+
+    const parsed = readSessions(null, paths);
+    const tUncertain = parsed.sessions.find((s) => s.rootSessionId === '01a27000-1111-7000-8000-000000000001');
+    const tChain = parsed.sessions.find((s) => s.rootSessionId === '01a27000-2222-7000-8000-000000000002');
+    const tLegacy = parsed.sessions.find((s) => s.rootSessionId === '01a27000-3333-7000-8000-000000000003');
+    const tRo = parsed.sessions.find((s) => s.rootSessionId === '01a27000-4444-7000-8000-000000000004');
+
+    assert.equal(tUncertain.dialogueRounds, 1);
+    assert.equal(tUncertain.turns[0].roundNumber, 1);
+    assert.equal(tUncertain.turns[0].needsWriteConfirm, true);
+
+    assert.equal(tChain.dialogueRounds, 1, 'Pre-flight failed retry must not increment dialogueRounds');
+    assert.equal(tChain.turns[0].roundNumber, 1);
+    assert.equal(tChain.turns[1].roundNumber, null);
+    assert.equal(tChain.turns[1].isLatestFailedTurn, true);
+    assert.equal(tChain.turns[1].needsWriteConfirm, true, 'Inherited write_retry_risk must still require write confirmation');
+
+    assert.equal(tLegacy.turns[0].needsWriteConfirm, true, 'Legacy write record without flags must conservatively require confirmation');
+
+    assert.equal(tRo.dialogueRounds, 0, 'Unstarted pre-turn failures must not increment dialogueRounds');
+    assert.deepEqual(tRo.turns.map((t) => t.roundNumber), [null, null]);
+    const briefMd = buildSessionMarkdownBrief(tRo);
+    assert.ok(briefMd.includes('## 排队等待超时'), briefMd);
+    assert.ok(briefMd.includes('## 派发前启动失败'), briefMd);
+    assert.ok(!briefMd.includes('派发前额度拦截'), briefMd);
+
+    // 2) P1-05 & P1-07: slot_acquired=false excluded from running count; protocol v1 & expectedAccountFp mismatch rejected
+    const writeLive = (key, convId, obj) => {
+      writeFileSync(join(paths.activeDir, `turn-${key}.json`), JSON.stringify({ agy_conversation_id: convId, ...obj }), 'utf-8');
+      writeFileSync(
+        join(paths.locksDir, `dispatch-${key}.lock`),
+        ` pid=${obj.pid} ts=${nowSec} dispatch_id=${obj.dispatch_id} phase=discuss\n`,
+        'utf-8'
+      );
+    };
+    // Conv A: pre-flight turn (slot_acquired: false, state: 'connecting') must NOT inflate running count!
+    writeLive(keyA, convA, {
+      dispatch_id: 'did-preflight-a',
+      pid: 81001,
+      mode: 'discuss',
+      state: 'connecting',
+      slot_acquired: false,
+      queue_protocol: 2,
+      account_fp: 'fp_acct_x',
+      account_label: 'x@example.com',
+      started_at: nowSec - 1,
+      updated_at: nowSec,
+      prompt: 'connecting',
+    });
+    // Conv B: legacy protocol v1 queued turn (no queue_protocol field)
+    writeLive(keyB, convB, {
+      dispatch_id: 'did-legacy-q',
+      pid: 81002,
+      mode: 'discuss',
+      state: 'queued',
+      account_fp: 'fp_acct_x',
+      queue_account_fp: 'fp_acct_x',
+      queue_limit: 1,
+      queue_active_count: 1,
+      started_at: nowSec - 5,
+      updated_at: nowSec,
+      prompt: 'legacy queued',
+    });
+    const alivePids = new Set([81001, 81002]);
+    const pidCheck = (p) => alivePids.has(Number(p));
+    const stPreflight = buildBoardState('', paths, pidCheck, {
+      conversationId: convA,
+      strictConversationScope: true,
+    });
+    assert.equal(stPreflight.concurrency.totalRunning, 0, 'slot_acquired=false pre-flight turn must not count as running');
+    assert.equal(stPreflight.concurrency.totalQueued, 1);
+
+    const legacyProtoRes = await handleQueuedTurnAction(
+      { action: 'bump_and_start', dispatchId: 'did-legacy-q', conversationId: convB, enforceConversationScope: true },
+      paths,
+      pidCheck
+    );
+    assert.equal(legacyProtoRes.ok, false);
+    assert.equal(legacyProtoRes.legacyProtocol, true);
+
+    // Upgrade Conv B to protocol v2 -> mismatched expectedAccountFp must be rejected
+    writeLive(keyB, convB, {
+      dispatch_id: 'did-v2-q',
+      pid: 81002,
+      mode: 'discuss',
+      state: 'queued',
+      slot_acquired: false,
+      queue_protocol: 2,
+      account_fp: 'fp_acct_y',
+      queue_account_fp: 'fp_acct_y',
+      queue_limit: 1,
+      queue_active_count: 1,
+      started_at: nowSec - 5,
+      updated_at: nowSec,
+      prompt: 'v2 queued',
+    });
+    const mismatchRes = await handleQueuedTurnAction(
+      {
+        action: 'bump_and_start',
+        dispatchId: 'did-v2-q',
+        conversationId: convB,
+        expectedAccountFp: 'fp_acct_x',
+        enforceConversationScope: true,
+      },
+      paths,
+      pidCheck
+    );
+    assert.equal(mismatchRes.ok, false);
+    assert.equal(mismatchRes.accountChanged, true);
+    assert.ok(!existsSync(join(paths.activeDir, 'bypass-did-v2-q.req')));
+
+    // 3) P1-01 strict allowWriteRetry + P1-08 UTF-16 surrogate safety, >140KB CRLF stdout, incomplete_handoff, Windows compact fallback, inflight-until-notified, queue_timeout
+    const surrogateStr = `abc🚀def`;
+    // 'a','b','c' (3) + high surrogate (1) -> slicing at 4 must back off to 3 instead of leaving a lone high surrogate!
+    const sliced = sliceSafeUtf16(surrogateStr, 4);
+    assert.equal(sliced, 'abc');
+
+    let fakeChild = null;
+    const notifyCalls = [];
+    let notifyResolver = null;
+    let notifyBehavior = 'ok';
+    let fakePlatform = 'darwin';
+
+    const retryCtrl = createBoardRetryController({
+      now: () => 1_700_000_000_000,
+      resolveDataPaths: () => paths,
+      isPidAlive: () => false,
+      platform: 'darwin',
+      spawnRetry: () => {
+        const ch = new EventEmitter();
+        ch.stdout = new EventEmitter();
+        ch.stderr = new EventEmitter();
+        ch.pid = 51515;
+        fakeChild = ch;
+        return ch;
+      },
+      notifyConversation: async (cid, msg, opts) => {
+        notifyCalls.push({ cid, msg, opts });
+        if (notifyBehavior === 'pending') {
+          return await new Promise((resolve) => {
+            notifyResolver = resolve;
+          });
+        }
+        if (notifyBehavior === 'argTooLongOnce') {
+          notifyBehavior = 'ok';
+          return { ok: false, argTooLong: true, error: 'E2BIG' };
+        }
+        return { ok: true, argTooLong: false, error: '' };
+      },
+      formatDispatchCliPrefix: () => 'python3 council_dispatch.py',
+    });
+
+    // Strict allowWriteRetry === true: string "false" must NOT bypass write confirm!
+    const strFalseRes = retryCtrl.startRetry({
+      conversationId: convA,
+      dispatchId: 'did-w-chain-preflight',
+      allowWriteRetry: 'false',
+    });
+    assert.equal(strFalseRes.ok, false);
+    assert.equal(strFalseRes.needsWriteConfirm, true, 'allowWriteRetry="false" must NOT be coerced to true');
+
+    // Case 3a: >140KB CRLF stdout with history_saved=false -> truncated body MUST NOT notify fake success!
+    assert.equal(retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-ro-startfail' }).ok, true);
+    const bigBody = `${'中文测试段落🚀'.repeat(20000)}\r\n`; // >140KB
+    const crlfHead =
+      '[model-council] mode=discuss status=ok elapsed=9.1s\r\n' +
+      'session_id: 01a27000-4444-7000-8000-000000000004\r\n' +
+      'root_session_id: 01a27000-4444-7000-8000-000000000004\r\n' +
+      'dispatch_id: did-big-unsaved\r\n' +
+      'history_saved: false\r\n' +
+      '--- CODEX RESPONSE ---\r\n';
+    // Split raw UTF-8 Buffer mid-character to exercise StringDecoder('utf8')
+    const rawBuf = Buffer.from(crlfHead + bigBody, 'utf-8');
+    fakeChild.stdout.emit('data', rawBuf.subarray(0, crlfHead.length + 1));
+    fakeChild.stdout.emit('data', rawBuf.subarray(crlfHead.length + 1));
+    fakeChild.emit('close', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(notifyCalls.length, 0, 'Truncated stdout with history_saved=false must NOT notify as success');
+    assert.equal(retryCtrl.getStatusForConversation(convA).lastOutcome.status, 'incomplete_handoff');
+    assert.equal(retryCtrl.getStatusForConversation(convA).lastOutcome.ok, false);
+
+    // Case 3b: >140KB CRLF stdout with history_saved=true -> header metadata retained, argTooLong triggers compact show fallback,
+    // AND inflightByConv stays busy until notifyConversation finishes!
+    // Append saved turn to history so findSavedTurn locates it
+    const savedBigRec = {
+      ts: nowSec - 10,
+      dispatch_id: 'did-big-saved',
+      mode: 'discuss',
+      phase: '立论对撞',
+      status: 'ok',
+      turn_started: true,
+      session_id: '01a27000-4444-7000-8000-000000000004',
+      root_session_id: '01a27000-4444-7000-8000-000000000004',
+      agy_conversation_id: convA,
+      title: '[研讨] 未启动轮次不编号',
+      sandbox: 'read-only',
+      prompt: 'discuss q2',
+      response: 'A'.repeat(60000),
+      error: '',
+    };
+    // Test pending inflight lock during notify first
+    notifyBehavior = 'pending';
+    assert.equal(retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-ro-startfail' }).ok, true);
+    writeFileSync(
+      paths.historyFile,
+      [...rows, savedBigRec].map((r) => JSON.stringify(r)).join('\n') + '\n',
+      'utf-8'
+    );
+    const savedHead =
+      '[model-council] mode=discuss status=ok elapsed=8.2s\r\n' +
+      'session_id: 01a27000-4444-7000-8000-000000000004\r\n' +
+      'root_session_id: 01a27000-4444-7000-8000-000000000004\r\n' +
+      'dispatch_id: did-big-saved\r\n' +
+      'history_saved: true\r\n' +
+      '--- CODEX RESPONSE ---\r\n';
+    fakeChild.stdout.emit('data', Buffer.from(savedHead + 'A'.repeat(160000), 'utf-8'));
+    fakeChild.emit('close', 0);
+    await new Promise((r) => setTimeout(r, 15));
+    // While notifyConversation is awaiting, convA MUST still report inFlight=true and reject concurrent retries!
+    assert.equal(retryCtrl.getStatusForConversation(convA).inFlight, true, 'inflightByConv must stay locked until notify settles');
+    const overlapRes = retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-w-uncertain', allowWriteRetry: true });
+    assert.equal(overlapRes.ok, false);
+    assert.equal(overlapRes.busy, true);
+    // Resolve notification with argTooLong -> triggers compact fallback automatically!
+    notifyBehavior = 'ok';
+    notifyResolver({ ok: false, argTooLong: true, error: 'E2BIG' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(retryCtrl.getStatusForConversation(convA).inFlight, false);
+    assert.equal(retryCtrl.getStatusForConversation(convA).lastOutcome.ok, true);
+    assert.equal(retryCtrl.getStatusForConversation(convA).lastOutcome.notified, true);
+    assert.equal(notifyCalls.length, 2, 'argTooLong must trigger compact show-only fallback notification');
+    assert.ok(notifyCalls[0].msg.includes('history_saved: true'));
+    assert.ok(notifyCalls[1].msg.includes('show --dispatch-id did-big-saved'));
+    assert.ok(notifyCalls[1].msg.length < 2500, 'Compact fallback must stay small');
+
+    // Case 3c: Windows 12,000-char handoff budget
+    const winMsg = buildRetryHandoffMessage(
+      'did-src',
+      { dispatchId: 'did-win', sessionId: 's1', rootSessionId: 's1', response: 'W'.repeat(20000) },
+      'python3 council_dispatch.py',
+      { platform: 'win32', historySaved: true }
+    );
+    assert.ok(winMsg.length < 13500, `Windows handoff budget must cap around 12000 chars, got ${winMsg.length}`);
+    assert.ok(winMsg.includes('show --dispatch-id did-win'));
+
+    // Case 3d: Exit code 11 with reason: queue_timeout -> distinct queue_timeout outcome!
+    assert.equal(retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-w-uncertain', allowWriteRetry: true }).ok, true);
+    fakeChild.stdout.emit(
+      'data',
+      '[model-council] mode=run status=timeout elapsed=30.0s\nreason: queue_timeout\ndispatch_id: did-qto-1\n'
+    );
+    fakeChild.emit('close', 11);
+    await new Promise((r) => setTimeout(r, 15));
+    const qtoOutcome = retryCtrl.getStatusForConversation(convA).lastOutcome;
+    assert.equal(qtoOutcome.status, 'queue_timeout');
+    assert.ok(qtoOutcome.message.includes('排队超时'), qtoOutcome.message);
+
+    // Case 3e: Exit code 2 with status=already_superseded -> friendly already_superseded outcome
+    assert.equal(retryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-w-uncertain', allowWriteRetry: true }).ok, true);
+    fakeChild.stdout.emit(
+      'data',
+      '[model-council] mode=retry status=already_superseded\nsuperseded_by_dispatch_id: did-later-ok\n'
+    );
+    fakeChild.emit('close', 2);
+    await new Promise((r) => setTimeout(r, 15));
+    const supOutcome = retryCtrl.getStatusForConversation(convA).lastOutcome;
+    assert.equal(supOutcome.status, 'already_superseded');
+    assert.ok(supOutcome.message.includes('无需重复重试'), supOutcome.message);
+
+    // 4) Post-review P0-01, P1-05, P2-01 regressions:
+    // P0-01: Legacy v4.7.0 write retry chain (D1 write timeout -> D2 legacy quota_exhausted) & pruned legacy parent
+    const legacyChainRows = [
+      {
+        ts: nowSec - 40,
+        dispatch_id: 'did-leg-w1',
+        mode: 'run',
+        phase: '编码协同',
+        status: 'timeout',
+        turn_started: true,
+        session_id: '01a27000-5555-7000-8000-000000000005',
+        root_session_id: '01a27000-5555-7000-8000-000000000005',
+        agy_conversation_id: convA,
+        title: '[编码] 旧版重试链',
+        sandbox: 'workspace-write',
+        prompt: 'write a',
+        response: '',
+        error: 'timeout',
+      },
+      {
+        ts: nowSec - 35,
+        dispatch_id: 'did-leg-w2',
+        mode: 'resume',
+        phase: '编码协同',
+        status: 'quota_exhausted',
+        turn_started: false,
+        retried_from_dispatch_id: 'did-leg-w1',
+        session_id: '01a27000-5555-7000-8000-000000000005',
+        root_session_id: '01a27000-5555-7000-8000-000000000005',
+        agy_conversation_id: convA,
+        title: '[编码] 旧版重试链',
+        sandbox: 'workspace-write',
+        prompt: 'write a',
+        response: '',
+        error: 'usageLimitExceeded',
+      },
+      {
+        ts: nowSec - 30,
+        dispatch_id: 'did-leg-pruned',
+        mode: 'resume',
+        phase: '编码协同',
+        status: 'quota_exhausted',
+        turn_started: false,
+        retried_from_dispatch_id: 'did-missing-ancestor',
+        session_id: '01a27000-6666-7000-8000-000000000006',
+        root_session_id: '01a27000-6666-7000-8000-000000000006',
+        agy_conversation_id: convA,
+        title: '[编码] 已裁剪旧版祖先',
+        sandbox: 'workspace-write',
+        prompt: 'write b',
+        response: '',
+        error: 'usageLimitExceeded',
+      },
+      // P2-01: Non-queue pre-flight RPC timeout must NOT be labeled as queue timeout
+      {
+        ts: nowSec - 25,
+        dispatch_id: 'did-preflight-rpc-to',
+        mode: 'discuss',
+        phase: '立论对撞',
+        status: 'timeout',
+        turn_started: false,
+        session_id: '01a27000-7777-7000-8000-000000000007',
+        root_session_id: '01a27000-7777-7000-8000-000000000007',
+        agy_conversation_id: convA,
+        title: '[研讨] 连接超时非排队',
+        sandbox: 'read-only',
+        prompt: 'hello',
+        response: '',
+        error: 'pre-flight RPC failed: JSON-RPC call account/read timed out after 30s',
+      },
+    ];
+    writeFileSync(
+      paths.historyFile,
+      [...rows, ...legacyChainRows].map((r) => JSON.stringify(r)).join('\n') + '\n',
+      'utf-8'
+    );
+    const parsedLeg = readSessions(null, paths);
+    const sLegChain = parsedLeg.sessions.find((s) => s.rootSessionId === '01a27000-5555-7000-8000-000000000005');
+    const sLegPruned = parsedLeg.sessions.find((s) => s.rootSessionId === '01a27000-6666-7000-8000-000000000006');
+    const sRpcTo = parsedLeg.sessions.find((s) => s.rootSessionId === '01a27000-7777-7000-8000-000000000007');
+    assert.equal(sLegChain.turns[1].needsWriteConfirm, true, 'P0-01: legacy quota retry of started write must require confirm');
+    assert.equal(sLegPruned.turns[0].needsWriteConfirm, true, 'P0-01: legacy write retry with missing ancestor must conservatively require confirm');
+    const rpcToBrief = buildSessionMarkdownBrief(sRpcTo);
+    assert.ok(rpcToBrief.includes('## 派发前连接超时'), rpcToBrief);
+    assert.ok(!rpcToBrief.includes('排队等待超时'), rpcToBrief);
+
+    // P1-05: Sync E2BIG sets argTooLong=true; Windows timeout sets argTooLong=false and MUST NOT double-send!
+    const fakeLsEnv = {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+      ANTIGRAVITY_CSRF_TOKEN: 'tok',
+    };
+    const syncE2Big = await sendConversationResumeNotification(convA, 'hello', {
+      env: fakeLsEnv,
+      execRunner: () => {
+        const e = new Error('spawn E2BIG');
+        e.code = 'E2BIG';
+        throw e;
+      },
+    });
+    assert.equal(syncE2Big.ok, false);
+    assert.equal(syncE2Big.argTooLong, true, 'P1-05: sync E2BIG must classify as argTooLong=true');
+
+    const winTimeoutNotify = await sendConversationResumeNotification(convA, 'hello', {
+      env: fakeLsEnv,
+      execRunner: (_f, _a, _o, cb) => {
+        const e = new Error('Command timed out');
+        e.killed = true;
+        e.code = 'ETIMEDOUT';
+        cb(e, '', '');
+      },
+    });
+    assert.equal(winTimeoutNotify.ok, false);
+    assert.equal(winTimeoutNotify.argTooLong, false, 'P1-05: killed timeout must NEVER classify as argTooLong');
+
+    const winNotifyCalls = [];
+    let winChild = null;
+    const winRetryCtrl = createBoardRetryController({
+      now: () => 1_700_000_000_000,
+      resolveDataPaths: () => paths,
+      isPidAlive: () => false,
+      platform: 'win32',
+      spawnRetry: () => {
+        const ch = new EventEmitter();
+        ch.stdout = new EventEmitter();
+        ch.stderr = new EventEmitter();
+        ch.pid = 52525;
+        winChild = ch;
+        return ch;
+      },
+      notifyConversation: async (cid, msg) => {
+        winNotifyCalls.push({ cid, msg });
+        return { ok: false, argTooLong: false, error: '通知主会话超时' };
+      },
+      formatDispatchCliPrefix: () => 'python3 council_dispatch.py',
+    });
+    assert.equal(winRetryCtrl.startRetry({ conversationId: convA, dispatchId: 'did-preflight-rpc-to' }).ok, true);
+    winChild.stdout.emit(
+      'data',
+      '[model-council] mode=discuss status=ok elapsed=2.1s\r\nsession_id: 01a27000-7777-7000-8000-000000000007\r\nroot_session_id: 01a27000-7777-7000-8000-000000000007\r\ndispatch_id: did-win-timeout-test\r\nhistory_saved: true\r\n--- CODEX RESPONSE ---\r\nok body\r\n'
+    );
+    winChild.emit('close', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(winNotifyCalls.length, 1, 'P1-05: Windows timeout failure must NOT re-send a second notification');
+
+    // 5) Round 2 review edge regressions:
+    // - P0-01: Legacy quota_exhausted with error=missing_turn_id_in_start_response + child quota retry BOTH need write confirm!
+    const missingTidRows = [
+      {
+        ts: nowSec - 20,
+        dispatch_id: 'did-miss-tid-1',
+        mode: 'run',
+        phase: '编码协同',
+        status: 'quota_exhausted',
+        turn_started: false,
+        session_id: '01a27000-8888-7000-8000-000000000008',
+        root_session_id: '01a27000-8888-7000-8000-000000000008',
+        agy_conversation_id: convA,
+        title: '[编码] 缺 turnId 遗留记录',
+        sandbox: 'workspace-write',
+        prompt: 'edit z',
+        response: '',
+        error: 'missing_turn_id_in_start_response',
+      },
+      {
+        ts: nowSec - 15,
+        dispatch_id: 'did-miss-tid-2',
+        mode: 'resume',
+        phase: '编码协同',
+        status: 'quota_exhausted',
+        turn_started: false,
+        retried_from_dispatch_id: 'did-miss-tid-1',
+        session_id: '01a27000-8888-7000-8000-000000000008',
+        root_session_id: '01a27000-8888-7000-8000-000000000008',
+        agy_conversation_id: convA,
+        title: '[编码] 缺 turnId 遗留记录',
+        sandbox: 'workspace-write',
+        prompt: 'edit z',
+        response: '',
+        error: 'usageLimitExceeded',
+      },
+    ];
+    writeFileSync(
+      paths.historyFile,
+      [...rows, ...legacyChainRows, ...missingTidRows].map((r) => JSON.stringify(r)).join('\n') + '\n',
+      'utf-8'
+    );
+    const parsedMiss = readSessions(null, paths);
+    const sMiss = parsedMiss.sessions.find((s) => s.rootSessionId === '01a27000-8888-7000-8000-000000000008');
+    assert.equal(sMiss.turns[0].needsWriteConfirm, true, 'P0-01 R2: missing_turn_id_in_start_response must require confirm');
+    assert.equal(sMiss.turns[1].needsWriteConfirm, true, 'P0-01 R2: child retry of missing_turn_id must inherit confirm');
+
+    // - P1-05 R2: Normal exit-1 error whose err.message embeds GPT reply containing "E2BIG" must NOT classify as argTooLong!
+    const bodyWithE2Big = await sendConversationResumeNotification(
+      convA,
+      '本次修复了 E2BIG 与 ENAMETOOLONG 及 command line is too long 误判',
+      {
+        env: fakeLsEnv,
+        execRunner: (_f, args, _o, cb) => {
+          const e = new Error(`Command failed: agentapi ${args.join(' ')}`);
+          e.code = 1;
+          cb(e, '', 'temporary server 500');
+        },
+      }
+    );
+    assert.equal(bodyWithE2Big.ok, false);
+    assert.equal(bodyWithE2Big.argTooLong, false, 'P1-05 R2: "E2BIG" in GPT reply body must NOT trigger argTooLong');
+
+    // - New P1 R2: Pre-write guard recover-<did>.json (status=error, response="") must NEVER masquerade as
+    //   a verified saved ok turn or override stdout / bypass incomplete_handoff!
+    const guardRecoverPath = join(paths.activeDir, 'recover-did-guard-short.json');
+    const guardRecoverTruncPath = join(paths.activeDir, 'recover-did-guard-trunc.json');
+    const guardNotifyCalls = [];
+    let guardChild = null;
+    const guardCtrl = createBoardRetryController({
+      now: () => 1_700_000_000_000,
+      resolveDataPaths: () => paths,
+      isPidAlive: () => false,
+      spawnRetry: () => {
+        const ch = new EventEmitter();
+        ch.stdout = new EventEmitter();
+        ch.stderr = new EventEmitter();
+        ch.pid = 53535;
+        guardChild = ch;
+        return ch;
+      },
+      notifyConversation: async (cid, msg) => {
+        guardNotifyCalls.push({ cid, msg });
+        return { ok: true, argTooLong: false, error: '' };
+      },
+      formatDispatchCliPrefix: () => 'python3 council_dispatch.py',
+    });
+    // Short complete stdout with history_saved=false + guard error snapshot written during child run:
+    // MUST preserve stdout response AND keep history_saved: false!
+    assert.equal(guardCtrl.startRetry({ conversationId: convA, dispatchId: 'did-preflight-rpc-to' }).ok, true);
+    writeFileSync(
+      guardRecoverPath,
+      JSON.stringify({
+        pid: 0,
+        ts: nowSec,
+        record: {
+          ts: nowSec,
+          dispatch_id: 'did-guard-short',
+          mode: 'run',
+          phase: '编码协同',
+          status: 'error',
+          turn_started: false,
+          start_uncertain: true,
+          write_retry_risk: true,
+          session_id: '01a27000-7777-7000-8000-000000000007',
+          root_session_id: '01a27000-7777-7000-8000-000000000007',
+          agy_conversation_id: convA,
+          sandbox: 'workspace-write',
+          prompt: 'write short',
+          response: '',
+          error: 'write_turn_unconfirmed_outcome',
+        },
+      }),
+      'utf-8'
+    );
+    guardChild.stdout.emit(
+      'data',
+      '[model-council] mode=run status=ok elapsed=3.1s\nsession_id: 01a27000-7777-7000-8000-000000000007\nroot_session_id: 01a27000-7777-7000-8000-000000000007\ndispatch_id: did-guard-short\nhistory_saved: false\n--- CODEX RESPONSE ---\n完整短正文不应被空保护快照覆盖\n'
+    );
+    guardChild.emit('close', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(guardNotifyCalls.length, 1);
+    assert.ok(guardNotifyCalls[0].msg.includes('history_saved: false'), guardNotifyCalls[0].msg);
+    assert.ok(guardNotifyCalls[0].msg.includes('完整短正文不应被空保护快照覆盖'), guardNotifyCalls[0].msg);
+    rmSync(guardRecoverPath, { force: true });
+
+    // Truncated 50k stdout with history_saved=false + guard error snapshot written during child run:
+    // MUST return incomplete_handoff (NOT fake success)!
+    assert.equal(guardCtrl.startRetry({ conversationId: convA, dispatchId: 'did-preflight-rpc-to' }).ok, true);
+    writeFileSync(
+      guardRecoverTruncPath,
+      JSON.stringify({
+        pid: 0,
+        ts: nowSec,
+        record: {
+          ts: nowSec,
+          dispatch_id: 'did-guard-trunc',
+          mode: 'run',
+          phase: '编码协同',
+          status: 'error',
+          turn_started: false,
+          start_uncertain: true,
+          write_retry_risk: true,
+          session_id: '01a27000-7777-7000-8000-000000000007',
+          root_session_id: '01a27000-7777-7000-8000-000000000007',
+          agy_conversation_id: convA,
+          sandbox: 'workspace-write',
+          prompt: 'write long',
+          response: '',
+          error: 'write_turn_unconfirmed_outcome',
+        },
+      }),
+      'utf-8'
+    );
+    guardChild.stdout.emit(
+      'data',
+      `[model-council] mode=run status=ok elapsed=3.1s\nsession_id: 01a27000-7777-7000-8000-000000000007\nroot_session_id: 01a27000-7777-7000-8000-000000000007\ndispatch_id: did-guard-trunc\nhistory_saved: false\n--- CODEX RESPONSE ---\n${'X'.repeat(55000)}\n`
+    );
+    guardChild.emit('close', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(guardNotifyCalls.length, 1, 'New P1 R2: guard error snapshot must NOT bypass incomplete_handoff');
+    assert.equal(guardCtrl.getStatusForConversation(convA).lastOutcome.status, 'incomplete_handoff');
+    rmSync(guardRecoverTruncPath, { force: true });
   } finally {
     rmSync(td, { recursive: true, force: true });
   }

@@ -1,5 +1,5 @@
 /**
- * ModelCouncil Board (模型议会 v4.7.0) — In-Antigravity Minimalist Sidecar Backend.
+ * ModelCouncil Board (模型议会 v4.7.1) — In-Antigravity Minimalist Sidecar Backend.
  */
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -11,16 +11,19 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const UI_VERSION = '4.7.0';
+const UI_VERSION = '4.7.1';
 const HISTORY_RETENTION_SEC = 30 * 86400;
 export const DEFAULT_ACCOUNT_CONCURRENCY = 1;
 export const MAX_ACCOUNT_CONCURRENCY = 6;
@@ -422,6 +425,73 @@ export function readSettings(paths = resolveDataPaths()) {
   return out;
 }
 
+const PRETURN_SAFE_ERR_RE =
+  /app-server start failed|pre-flight rpc failed|thread\/(?:read|resume|start|fork) failed|account concurrency/i;
+const UNCERTAIN_START_ERR_RE = /missing_turn_id_in_start_response|write_turn_unconfirmed_outcome/i;
+
+function turnNeedsWriteConfirm(t, sbx) {
+  if (!sbx || sbx === 'read-only') return false;
+  if (t.write_retry_risk === true || t.turn_started === true || t.start_uncertain === true) {
+    return true;
+  }
+  if (UNCERTAIN_START_ERR_RE.test(String(t.error || ''))) {
+    return true;
+  }
+  if (t.start_uncertain === undefined && t.write_retry_risk === undefined) {
+    const st = String(t.status || '');
+    if (st === 'quota_exhausted') return false;
+    if (PRETURN_SAFE_ERR_RE.test(String(t.error || ''))) return false;
+    if (UUID_RE.test(String(t.session_id || '').trim()) && ['timeout', 'error', 'interrupted'].includes(st)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveGroupChainWriteRisk(groupTurns, rawByDid) {
+  for (const turn of groupTurns) {
+    if (!turn || turn.isConclude || !turn.sandbox || turn.sandbox === 'read-only') continue;
+    if (turn.writeRetryRisk) {
+      turn.needsWriteConfirm = true;
+      continue;
+    }
+    const rawSelf = turn.dispatchId ? rawByDid.get(turn.dispatchId) : null;
+    if (!rawSelf) continue;
+    const visited = new Set();
+    if (turn.dispatchId) visited.add(turn.dispatchId);
+    let cur = rawSelf;
+    let risky = false;
+    while (true) {
+      const parentDid = String(cur.retried_from_dispatch_id || '').trim();
+      if (!parentDid) break;
+      const curIsLegacy = cur.write_retry_risk === undefined;
+      if (visited.has(parentDid)) {
+        if (curIsLegacy) risky = true;
+        break;
+      }
+      visited.add(parentDid);
+      const parent = rawByDid.get(parentDid);
+      if (!parent) {
+        if (curIsLegacy) risky = true;
+        break;
+      }
+      if (turnNeedsWriteConfirm(parent, String(parent.sandbox || turn.sandbox))) {
+        risky = true;
+        break;
+      }
+      cur = parent;
+    }
+    if (risky) {
+      turn.writeRetryRisk = true;
+      turn.needsWriteConfirm = true;
+    }
+  }
+}
+
+export function occupiesAccountSlot(t) {
+  return Boolean(t && typeof t === 'object' && t.state !== 'queued' && t.slotAcquired !== false);
+}
+
 function defaultPhaseForMode(mode, sandbox) {
   if (mode === 'resume') return sandbox === 'read-only' ? '交锋反刍' : '编码追补';
   const map = {
@@ -793,10 +863,14 @@ export function readSessions(
         group.priorConclusion = cObj;
       }
     } else {
-      // Pre-flight quota blocks never reached GPT; quota hits after turn/start did and are numbered
-      const countsAsRound = turnStatus !== 'quota_exhausted' || t.turn_started === true;
+      // Pre-flight quota blocks, queue timeouts, and unstarted pre-turn failures never reached GPT and are not numbered
+      const countsAsRound =
+        t.turn_started === true || t.start_uncertain === true
+          ? true
+          : t.turn_started === false
+            ? false
+            : turnStatus !== 'quota_exhausted';
       if (countsAsRound) {
-        // Every actually-dispatched dialogue turn is numbered (timeouts/errors included); pre-flight quota blocks are not
         group.dialogueRounds += 1;
       }
       if (turnStatus === 'ok') {
@@ -869,8 +943,14 @@ export function readSessions(
     }
     group.displaySessionId = group.latestValidSessionId || group.latestSessionId;
 
-    const roundNumber =
-      !isConclude && (turnStatus !== 'quota_exhausted' || t.turn_started === true) ? group.dialogueRounds : null;
+    const roundCounts =
+      !isConclude &&
+      (t.turn_started === true || t.start_uncertain === true
+        ? true
+        : t.turn_started === false
+          ? false
+          : turnStatus !== 'quota_exhausted');
+    const roundNumber = roundCounts ? group.dialogueRounds : null;
     // Each turn keeps the caller identity recorded at that time (never inherit a later model)
     const turnCallerModel = recCallerModel;
     const turnCallerEffort = recCallerModel ? recCallerEffort : '';
@@ -887,6 +967,7 @@ export function readSessions(
       mode: tMode,
       phase: phaseStr,
       status: turnStatus,
+      reason: String(t.reason || ''),
       title: String(t.title || ''),
       callerModel: turnCallerModel,
       callerEffort: turnCallerEffort,
@@ -904,6 +985,8 @@ export function readSessions(
       response: String(t.response || ''),
       error: String(t.error || ''),
       turnStarted: Boolean(t.turn_started),
+      startUncertain: Boolean(t.start_uncertain),
+      writeRetryRisk: turnNeedsWriteConfirm(t, sbx),
       retriedFromDispatchId: String(t.retried_from_dispatch_id || ''),
       initiatedBy: String(t.initiated_by || ''),
       hasRetryablePayload: Boolean(
@@ -914,12 +997,20 @@ export function readSessions(
             (t.retry_spec && typeof t.retry_spec === 'object' && t.retry_spec.review_target))
       ),
       isLatestFailedTurn: false,
-      needsWriteConfirm: Boolean(sbx && sbx !== 'read-only' && t.turn_started === true),
+      needsWriteConfirm: turnNeedsWriteConfirm(t, sbx),
     });
+    if (t.dispatch_id) {
+      if (!group._rawByDid) group._rawByDid = new Map();
+      group._rawByDid.set(String(t.dispatch_id), t);
+    }
   }
 
   const allSessions = Array.from(grouped.values()).sort((a, b) => b.updatedAt - a.updatedAt);
   for (const g of allSessions) {
+    if (g._rawByDid) {
+      resolveGroupChainWriteRisk(g.turns, g._rawByDid);
+      delete g._rawByDid;
+    }
     let lastDialogue = null;
     for (let i = g.turns.length - 1; i >= 0; i--) {
       if (!g.turns[i].isConclude) {
@@ -985,6 +1076,7 @@ function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, p
   const liveStateStr = String(obj.state || 'working');
   const queueLimitRaw = Number(obj.queue_limit || 0);
   const queueActiveRaw = Number(obj.queue_active_count);
+  const queueProtoRaw = Number(obj.queue_protocol || 1);
 
   return {
     dispatchId: did,
@@ -992,6 +1084,8 @@ function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, p
     mode,
     phase: String(obj.phase || defaultPhaseForMode(mode, sbx)),
     state: liveStateStr,
+    slotAcquired: obj.slot_acquired !== false,
+    queueProtocol: Number.isFinite(queueProtoRaw) && queueProtoRaw >= 1 ? Math.floor(queueProtoRaw) : 1,
     activity: String(obj.activity || 'GPT 正在处理任务…'),
     streamIdleSec: reportedStreamIdle,
     waitingLong: liveStateStr !== 'queued' && reportedStreamIdle >= 30,
@@ -1165,6 +1259,8 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
       partialResponse: activeTurn.partialResponse,
       partialSig: activeTurn.partialSig || String((activeTurn.partialResponse || '').length),
       liveActivity: liveActivityText,
+      slotAcquired: activeTurn.slotAcquired !== false,
+      queueProtocol: activeTurn.queueProtocol || 1,
       queueAccountFp: activeTurn.queueAccountFp || '',
       queueAccountLabel: activeTurn.queueAccountLabel || '',
       queueLimit: activeTurn.queueLimit || 0,
@@ -1244,6 +1340,8 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
     partialResponse: activeTurn.partialResponse,
     partialSig: activeTurn.partialSig || String((activeTurn.partialResponse || '').length),
     liveActivity: liveActivityText,
+    slotAcquired: activeTurn.slotAcquired !== false,
+    queueProtocol: activeTurn.queueProtocol || 1,
     queueAccountFp: activeTurn.queueAccountFp || '',
     queueAccountLabel: activeTurn.queueAccountLabel || '',
     queueLimit: activeTurn.queueLimit || 0,
@@ -1406,6 +1504,8 @@ export function computeConcurrencySnapshot(
   for (const t of Array.isArray(allLiveTurns) ? allLiveTurns : []) {
     if (!t || typeof t !== 'object') continue;
     const isQueued = t.state === 'queued';
+    const isOccupyingSlot = occupiesAccountSlot(t);
+    if (!isQueued && !isOccupyingSlot) continue;
     const fp = String((isQueued ? t.queueAccountFp || t.accountFp : t.accountFp) || '').trim();
     const key = fp || 'unknown';
     const lbl = String((isQueued ? t.queueAccountLabel || t.accountLabel : t.accountLabel) || '').trim();
@@ -1426,7 +1526,7 @@ export function computeConcurrencySnapshot(
     if (isQueued) {
       entry.queued += 1;
       totalQueued += 1;
-    } else {
+    } else if (isOccupyingSlot) {
       entry.running += 1;
       totalRunning += 1;
     }
@@ -1587,7 +1687,7 @@ export function buildBoardState(
     const concurrency = computeConcurrencySnapshot(allLiveTurns, settings, effectiveQuota, activeTurn);
     const concSig = formatConcurrencySig(concurrency);
     const activeSig = activeTurn
-      ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.queueActiveCount || 0}/${activeTurn.queueLimit || 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
+      ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.slotAcquired ? 1 : 0}:${activeTurn.queueProtocol || 1}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.queueAccountFp || ''}:${activeTurn.queueActiveCount || 0}/${activeTurn.queueLimit || 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
       : 'idle';
     const etagInput = `${UI_VERSION}|conv:${convId}|${sharedMetaSig}|${scopedHistorySig}|${activeSig}|${concSig}${retrySig ? `|${retrySig}` : ''}`;
     const etag = createHash('sha256')
@@ -1633,7 +1733,7 @@ export function buildBoardState(
   const concurrency = computeConcurrencySnapshot(allLiveTurns, settings, effectiveQuota, activeTurn);
   const concSig = formatConcurrencySig(concurrency);
   const activeSig = activeTurn
-    ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.queueActiveCount || 0}/${activeTurn.queueLimit || 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
+    ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.slotAcquired ? 1 : 0}:${activeTurn.queueProtocol || 1}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.queueAccountFp || ''}:${activeTurn.queueActiveCount || 0}/${activeTurn.queueLimit || 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
     : 'idle';
   const unscopedExpirySig = `${allVisibleSessions.length}:${totalTurns}`;
   const etag = createHash('sha256')
@@ -2501,7 +2601,34 @@ export function createLifecycleSyncController(deps = {}) {
   };
 }
 
-export function cancelVerifiedActiveTurn(
+function execFileTextAsync(file, args, opts = {}) {
+  return new Promise((resolvePromise) => {
+    try {
+      execFile(
+        file,
+        args,
+        Object.assign({ encoding: 'utf-8', maxBuffer: 512 * 1024 }, opts),
+        (err, stdout, stderr) => {
+          resolvePromise({
+            status: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
+            stdout: String(stdout || ''),
+            stderr: String(stderr || ''),
+            error: err || null,
+          });
+        }
+      );
+    } catch (syncErr) {
+      resolvePromise({
+        status: 1,
+        stdout: '',
+        stderr: String((syncErr && syncErr.message) || ''),
+        error: syncErr,
+      });
+    }
+  });
+}
+
+export async function cancelVerifiedActiveTurn(
   payload = {},
   paths = resolveDataPaths(),
   pidCheck = isPidAlive,
@@ -2573,52 +2700,54 @@ export function cancelVerifiedActiveTurn(
   };
   const sleep100ms =
     typeof hooks.onWaitTick === 'function'
-      ? () => hooks.onWaitTick(100)
-      : (() => {
-          const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
-          return () => Atomics.wait(sleepBuf, 0, 0, 100);
-        })();
-  const waitCooperativeExit = (maxTicks100ms, savingGraceTicks100ms = 25) => {
+      ? async () => await hooks.onWaitTick(100)
+      : () =>
+          new Promise((resolveWait) => {
+            const t = setTimeout(resolveWait, 100);
+            if (t && typeof t.unref === 'function') t.unref();
+          });
+  const waitCooperativeExit = async (maxTicks100ms, savingGraceTicks100ms = 25) => {
     for (let i = 0; i < maxTicks100ms && pidCheck(active.pid); i++) {
-      sleep100ms();
+      await sleep100ms();
     }
     for (
       let g = 0;
       g < savingGraceTicks100ms && pidCheck(active.pid) && isSavingCancellation();
       g++
     ) {
-      sleep100ms();
+      await sleep100ms();
     }
   };
 
   if (process.platform === 'win32') {
     const cmdLine =
       typeof hooks.inspectCmdLine === 'function'
-        ? String(hooks.inspectCmdLine(active.pid) || '')
+        ? String((await hooks.inspectCmdLine(active.pid)) || '')
         : String(
-            (spawnSync(
-              'powershell.exe',
-              [
-                '-NoProfile',
-                '-Command',
-                `(Get-CimInstance Win32_Process -Filter "ProcessId=${active.pid}").CommandLine`,
-              ],
-              { timeout: 3000, encoding: 'utf-8', env: childEnv }
-            ) || {}).stdout || ''
+            (
+              await execFileTextAsync(
+                'powershell.exe',
+                [
+                  '-NoProfile',
+                  '-Command',
+                  `(Get-CimInstance Win32_Process -Filter "ProcessId=${active.pid}").CommandLine`,
+                ],
+                { timeout: 3000, env: childEnv }
+              )
+            ).stdout || ''
           );
     if (!cmdLine.includes('council_dispatch.py') && !cmdLine.includes('codex_dispatch.py')) {
       return { ok: false, error: '进程命令行校验未通过，拒绝终止非调度进程' };
     }
     writeCoopCancelMarker();
     // Give Python up to 2.8s + 2.5s saving grace to cooperatively interrupt turn and archive partial history
-    waitCooperativeExit(28);
+    await waitCooperativeExit(28);
     if (pidCheck(active.pid) && lockStillOwnedByActive()) {
       const tk =
         typeof hooks.killProcess === 'function'
-          ? hooks.killProcess(active.pid)
-          : spawnSync('taskkill', ['/F', '/PID', String(active.pid), '/T'], {
+          ? await hooks.killProcess(active.pid)
+          : await execFileTextAsync('taskkill', ['/F', '/PID', String(active.pid), '/T'], {
               timeout: 4000,
-              encoding: 'utf-8',
               env: childEnv,
             });
       if ((!tk || tk.status !== 0) && pidCheck(active.pid)) {
@@ -2631,24 +2760,25 @@ export function cancelVerifiedActiveTurn(
   } else {
     const cmdLine =
       typeof hooks.inspectCmdLine === 'function'
-        ? String(hooks.inspectCmdLine(active.pid) || '')
+        ? String((await hooks.inspectCmdLine(active.pid)) || '')
         : String(
-            (spawnSync('ps', ['-p', String(active.pid), '-o', 'command='], {
-              timeout: 2500,
-              encoding: 'utf-8',
-              env: childEnv,
-            }) || {}).stdout || ''
+            (
+              await execFileTextAsync('ps', ['-p', String(active.pid), '-o', 'command='], {
+                timeout: 2500,
+                env: childEnv,
+              })
+            ).stdout || ''
           );
     if (!cmdLine.includes('council_dispatch.py') && !cmdLine.includes('codex_dispatch.py')) {
       return { ok: false, error: '进程命令行校验未通过，拒绝终止非调度进程' };
     }
     writeCoopCancelMarker();
     // Prefer cooperative cancel marker first (800ms + up to 2.5s saving grace); only send SIGTERM if still alive
-    waitCooperativeExit(8);
+    await waitCooperativeExit(8);
     if (pidCheck(active.pid) && lockStillOwnedByActive()) {
       try {
         if (typeof hooks.killProcess === 'function') {
-          hooks.killProcess(active.pid);
+          await hooks.killProcess(active.pid);
         } else {
           process.kill(active.pid, 'SIGTERM');
         }
@@ -2663,11 +2793,35 @@ export function cancelVerifiedActiveTurn(
   return { ok: true, dispatchId: active.dispatchId, pid: active.pid };
 }
 
+function writeAtomicQueueActionReq(paths, dispatchId, payloadObj) {
+  const safeDid = String(dispatchId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  if (!safeDid || !paths || !paths.activeDir) {
+    throw new Error('无效的调度标识，无法写入排队控制指令');
+  }
+  mkdirSync(paths.activeDir, { recursive: true });
+  const target = join(paths.activeDir, `bypass-${safeDid}.req`);
+  const tmp = join(
+    paths.activeDir,
+    `.bypass-${safeDid}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`
+  );
+  try {
+    writeFileSync(tmp, `${JSON.stringify(payloadObj)}\n`, { encoding: 'utf-8', mode: 0o600 });
+    renameSync(tmp, target);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
 export async function handleQueuedTurnAction(
   payload = {},
   paths = resolveDataPaths(),
   pidCheck = isPidAlive,
-  deps = {}
+  _deps = {}
 ) {
   const action = String(payload.action || '').trim();
   if (action !== 'bump_and_start' && action !== 'bypass_once') {
@@ -2675,6 +2829,7 @@ export async function handleQueuedTurnAction(
   }
   const reqDid = String(payload.dispatchId || '').trim();
   const reqConv = String(payload.conversationId || '').trim();
+  const expectedAccountFp = String(payload.expectedAccountFp || '').trim();
   const enforceScope = Boolean(payload.enforceConversationScope || reqConv);
   if (enforceScope && !isValidConversationId(reqConv)) {
     return { ok: false, error: '未识别到当前会话上下文，拒绝执行排队操作' };
@@ -2708,97 +2863,85 @@ export async function handleQueuedTurnAction(
     return { ok: true, alreadyStarted: true, dispatchId: active.dispatchId, message: '该任务已开始执行' };
   }
 
-  const writeBypassMarker = () => {
-    const safeDid = String(active.dispatchId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
-    if (!safeDid || !paths.activeDir) {
-      throw new Error('无效的调度标识，无法写入插队标记');
-    }
-    mkdirSync(paths.activeDir, { recursive: true });
-    writeFileSync(join(paths.activeDir, `bypass-${safeDid}.req`), `${Date.now()}\n`, 'utf-8');
-  };
-
-  if (action === 'bypass_once') {
-    try {
-      writeBypassMarker();
-    } catch (err) {
-      return { ok: false, error: formatFriendlyCliError('', err, '写入插队标记失败') };
-    }
-    invalidateRuntimeCaches();
+  if (Number(active.queueProtocol || 1) < 2) {
     return {
-      ok: true,
-      action: 'bypass_once',
-      dispatchId: active.dispatchId,
-      message: '已仅本次插队启动，正在连接 Codex…',
+      ok: false,
+      legacyProtocol: true,
+      error: '该排队任务由旧版调度进程发起，请等待其自动出队；新发起的轮次将支持新版并发控制',
     };
   }
 
-  // action === 'bump_and_start'
   const accountFp = String(active.queueAccountFp || active.accountFp || '').trim();
   if (!ACCOUNT_FP_SAFE_RE.test(accountFp)) {
-    try {
-      writeBypassMarker();
-    } catch (err) {
-      return { ok: false, error: formatFriendlyCliError('', err, '启动排队任务失败') };
-    }
-    invalidateRuntimeCaches();
+    return { ok: false, error: '未识别到排队账号指纹，请刷新后重试' };
+  }
+  if (expectedAccountFp && expectedAccountFp !== accountFp) {
+    return { ok: false, accountChanged: true, error: '排队账号已变化，请刷新后重试' };
+  }
+
+  // Hard physical 6-slot ceiling guard (using only slot-occupying live turns, never pre-flight probes)
+  const allLive = listAllLiveActiveTurns(new Set(), paths, pidCheck);
+  const liveRunningOnAcct = allLive.filter(
+    (t) => occupiesAccountSlot(t) && String(t.accountFp || '').trim() === accountFp
+  ).length;
+  const observedRunning = Math.max(liveRunningOnAcct, Number(active.queueActiveCount || 0));
+  if (observedRunning >= MAX_ACCOUNT_CONCURRENCY) {
     return {
-      ok: true,
-      action: 'bypass_once',
-      dispatchId: active.dispatchId,
-      message: '已立即启动排队任务，正在连接 Codex…',
+      ok: false,
+      atMaxCeiling: true,
+      error: `该账号已达物理并发上限（${MAX_ACCOUNT_CONCURRENCY}/${MAX_ACCOUNT_CONCURRENCY}），请等待任一会话结束后自动启动`,
     };
   }
 
-  const allLive = listAllLiveActiveTurns(new Set(), paths, pidCheck);
-  const liveRunningOnAcct = allLive.filter(
-    (t) => t && t.state !== 'queued' && String(t.accountFp || '').trim() === accountFp
-  ).length;
-  const observedRunning = Math.max(liveRunningOnAcct, Number(active.queueActiveCount || 0));
-  const minLimit = Math.min(MAX_ACCOUNT_CONCURRENCY, Math.max(2, observedRunning + 1));
-
-  const updateSettingsFn =
-    typeof deps.updateSettings === 'function'
-      ? deps.updateSettings
-      : (p) => enqueueBoardSettingsUpdate(p);
-  const saveRes = await updateSettingsFn({
-    bump_account_fp: accountFp,
-    min_limit: minLimit,
-  });
-  if (!saveRes || !saveRes.ok) {
-    return { ok: false, error: (saveRes && saveRes.error) || '调高并发上限失败' };
-  }
-
-  const newLimit =
-    typeof saveRes.bumpedLimit === 'number'
-      ? saveRes.bumpedLimit
-      : getAccountConcurrencyLimit(saveRes.settings, accountFp);
-  const atMaxCeiling = observedRunning >= newLimit;
-  if (atMaxCeiling) {
-    try {
-      writeBypassMarker();
-    } catch (err) {
-      return { ok: false, error: formatFriendlyCliError('', err, '已达最大并发上限且插队标记写入失败') };
-    }
+  try {
+    writeAtomicQueueActionReq(paths, active.dispatchId, {
+      action,
+      account_fp: accountFp,
+      dispatch_id: active.dispatchId,
+      ts: Date.now(),
+    });
+  } catch (err) {
+    return { ok: false, error: formatFriendlyCliError('', err, '发送排队启动指令失败') };
   }
   invalidateRuntimeCaches();
   return {
     ok: true,
-    action: 'bump_and_start',
+    queuedCmd: true,
+    action,
     dispatchId: active.dispatchId,
     accountFp,
-    newLimit,
-    atMaxCeiling,
-    settings: saveRes.settings,
-    message: atMaxCeiling
-      ? `该账号并发上限已达最大值（${MAX_ACCOUNT_CONCURRENCY}），已立即插队启动本轮`
-      : `已将该账号并发上限调高至 ${newLimit}，正在立即启动…`,
+    message:
+      action === 'bump_and_start'
+        ? '已请求调高该账号并发上限并立即启动本轮…'
+        : '已请求仅本次插队启动，正在分配槽位…',
   };
 }
 
-const MAX_HANDOFF_RESPONSE_CHARS = 24000;
+const MAX_HANDOFF_RESPONSE_CHARS_POSIX = 24000;
+const MAX_HANDOFF_RESPONSE_CHARS_WIN32 = 12000;
+const MAX_CAPTURED_HEADER_CHARS = 16384;
+const MAX_CAPTURED_BODY_CHARS = 48000;
 const RETRY_OUTCOME_TTL_MS = 5 * 60 * 1000;
 
-export function buildRetryHandoffMessage(sourceDispatchId, completedTurn, cliPrefix = '') {
+export function sliceSafeUtf16(str, maxUnits) {
+  const s = String(str || '');
+  if (s.length <= maxUnits) return s;
+  let end = Math.max(0, maxUnits);
+  if (end > 0) {
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return s.slice(0, end);
+}
+
+export function buildRetryHandoffMessage(
+  sourceDispatchId,
+  completedTurn,
+  cliPrefix = '',
+  options = {}
+) {
   const newDid = String((completedTurn && completedTurn.dispatchId) || '').trim();
   const sid = String((completedTurn && completedTurn.sessionId) || '').trim();
   const rootSid = String((completedTurn && completedTurn.rootSessionId) || sid).trim();
@@ -2811,13 +2954,33 @@ export function buildRetryHandoffMessage(sourceDispatchId, completedTurn, cliPre
     (completedTurn && (completedTurn.accountLabel || (completedTurn.accountFp ? `#${completedTurn.accountFp}` : ''))) || ''
   ).trim();
   const rawResp = String((completedTurn && completedTurn.response) || '').trim();
+  const historySaved = options.historySaved !== false;
+  const compactOnly = Boolean(options.compactOnly);
+  const defaultBudget =
+    (options.platform || process.platform) === 'win32'
+      ? MAX_HANDOFF_RESPONSE_CHARS_WIN32
+      : MAX_HANDOFF_RESPONSE_CHARS_POSIX;
+  const maxChars =
+    typeof options.maxResponseChars === 'number' && options.maxResponseChars > 0
+      ? options.maxResponseChars
+      : defaultBudget;
+  const showCmd = `${cliPrefix || 'python3 council_dispatch.py'} show --dispatch-id ${newDid}`;
 
-  let bodyResp = rawResp;
-  if (bodyResp.length > MAX_HANDOFF_RESPONSE_CHARS) {
-    const showCmd = `${cliPrefix || 'python3 council_dispatch.py'} show --dispatch-id ${newDid}`;
-    bodyResp =
-      `${bodyResp.slice(0, MAX_HANDOFF_RESPONSE_CHARS)}\n\n` +
-      `[回复较长已截断，完整内容请执行：${showCmd}]`;
+  let bodyResp = '';
+  if (compactOnly) {
+    bodyResp = historySaved
+      ? `[结果已保存至本地历史，完整回复请执行：${showCmd}]`
+      : '';
+  } else if (rawResp) {
+    if (rawResp.length > maxChars) {
+      bodyResp =
+        `${sliceSafeUtf16(rawResp, maxChars)}\n\n` +
+        (historySaved
+          ? `[回复较长已截断，完整内容请执行：${showCmd}]`
+          : '[回复较长已截断，且本次未写入本地历史]');
+    } else {
+      bodyResp = rawResp;
+    }
   }
 
   const metaLines = [
@@ -2830,7 +2993,7 @@ export function buildRetryHandoffMessage(sourceDispatchId, completedTurn, cliPre
     `- root_session_id: ${rootSid || 'unknown'}`,
     `- mode: ${mode}${phase ? ` | phase: ${phase}` : ''} | sandbox: ${sandbox}`,
     `- model: ${model || 'default'}${effort ? ` (effort=${effort})` : ''}${account ? ` | account: ${account}` : ''}`,
-    '- history_saved: true',
+    `- history_saved: ${historySaved ? 'true' : 'false'}`,
   ];
 
   if (bodyResp) {
@@ -2841,7 +3004,9 @@ export function buildRetryHandoffMessage(sourceDispatchId, completedTurn, cliPre
     '',
     '[接续指令]',
     '1. 若主会话此前因额度满设置了 3 分钟等待定时器，本通知已自动唤醒主会话（无需再等待或重新执行 quota 轮询）。',
-    `2. 若此前尚未处理 dispatch_id=${newDid || '本次重试'} 的结果，请直接吸收上述 GPT 回复，从上次断点继续推进剩余任务步骤（如继续下一轮交锋、conclude 落槌、代码修改验证或最终交付）。`,
+    historySaved
+      ? `2. 若此前尚未处理 dispatch_id=${newDid || '本次重试'} 的结果，请直接吸收上述 GPT 回复，从上次断点继续推进剩余任务步骤（如继续下一轮交锋、conclude 落槌、代码修改验证或最终交付）。`
+      : `2. 注意本轮未写入本地 history.jsonl（history_saved=false），请直接吸收上述完整 GPT 回复推进剩余步骤，切勿对本轮调用 conclude。`,
     `3. 若主会话已通过 wait 读取并处理过 dispatch_id=${newDid || '本次重试'}，请忽略本条重复通知；切勿重复重跑 source_dispatch_id=${sourceDispatchId || '原轮次'}。`
   );
 
@@ -2871,6 +3036,25 @@ async function resolveConversationProjectId(conversationId, lsOrigin, csrfToken)
   } catch {
     return '';
   }
+}
+
+function isDefiniteArgTooLongError(err, stderr = '') {
+  if (!err || err.killed) return false;
+  const errCode = String(err.code || '').toUpperCase();
+  if (errCode === 'ETIMEDOUT') return false;
+  if (errCode === 'E2BIG' || errCode === 'ENAMETOOLONG') return true;
+  // Never scan `err.message` broadly: Node's execFile embeds the full command line (including GPT
+  // response text!) in `err.message`, so a reply discussing "E2BIG" must not trigger a resend.
+  const safeStderr = String(stderr || '');
+  if (/timed?\s*out/i.test(safeStderr)) return false;
+  if (typeof err.code === 'number') {
+    return /the command line is too long|argument list too long/i.test(safeStderr);
+  }
+  const syscall = String(err.syscall || '').toLowerCase();
+  if (syscall.startsWith('spawn') && /E2BIG|ENAMETOOLONG|command line is too long/i.test(String(err.message || ''))) {
+    return true;
+  }
+  return /the command line is too long|argument list too long/i.test(safeStderr);
 }
 
 export async function sendConversationResumeNotification(
@@ -2908,43 +3092,115 @@ export async function sendConversationResumeNotification(
   }
 
   return await new Promise((resolvePromise) => {
-    execRunner(file, args, { timeout: 12000, env: childEnv, maxBuffer: 1024 * 1024 }, (err, _stdout, stderr) => {
-      if (err) {
-        resolvePromise({
-          ok: false,
-          error: formatFriendlyCliError(stderr, err, '通知主会话失败', '通知主会话超时'),
-        });
-        return;
-      }
-      resolvePromise({ ok: true, error: '' });
-    });
+    const resolveFailure = (err, stderr = '') => {
+      resolvePromise({
+        ok: false,
+        argTooLong: isDefiniteArgTooLongError(err, stderr),
+        error: formatFriendlyCliError(stderr, err, '通知主会话失败', '通知主会话超时'),
+      });
+    };
+    try {
+      execRunner(file, args, { timeout: 12000, env: childEnv, maxBuffer: 1024 * 1024 }, (err, _stdout, stderr) => {
+        if (err) {
+          resolveFailure(err, stderr);
+          return;
+        }
+        resolvePromise({ ok: true, argTooLong: false, error: '' });
+      });
+    } catch (syncErr) {
+      resolveFailure(syncErr, '');
+    }
   });
 }
 
-function parseDispatchStdoutFields(stdoutText) {
+function createStdoutTurnCollector() {
+  const decoder = new StringDecoder('utf8');
+  const MARKER_RE = /(?:^|\r?\n)--- CODEX RESPONSE ---\r?\n/;
+  let inBody = false;
+  let headerBuf = '';
+  let bodyBuf = '';
+  let bodyTruncated = false;
+
+  const pushText = (text) => {
+    if (!text) return;
+    if (!inBody) {
+      headerBuf += text;
+      const m = MARKER_RE.exec(headerBuf);
+      if (m) {
+        const headPart = headerBuf.slice(0, m.index);
+        const bodyPart = headerBuf.slice(m.index + m[0].length);
+        headerBuf = headPart.length > MAX_CAPTURED_HEADER_CHARS ? headPart.slice(0, MAX_CAPTURED_HEADER_CHARS) : headPart;
+        inBody = true;
+        if (bodyPart.length > MAX_CAPTURED_BODY_CHARS) {
+          bodyBuf = sliceSafeUtf16(bodyPart, MAX_CAPTURED_BODY_CHARS);
+          bodyTruncated = true;
+        } else {
+          bodyBuf = bodyPart;
+        }
+      } else if (headerBuf.length > MAX_CAPTURED_HEADER_CHARS + 64) {
+        // Keep the head (metadata lines live at the very top!) and a small tail overlap for marker split safety
+        const tailOverlap = headerBuf.slice(-48);
+        headerBuf = headerBuf.slice(0, MAX_CAPTURED_HEADER_CHARS) + '\n' + tailOverlap;
+      }
+    } else if (!bodyTruncated) {
+      const remaining = MAX_CAPTURED_BODY_CHARS - bodyBuf.length;
+      if (text.length > remaining) {
+        bodyBuf += sliceSafeUtf16(text, remaining);
+        bodyTruncated = true;
+      } else {
+        bodyBuf += text;
+      }
+    }
+  };
+
+  return {
+    push(chunk) {
+      if (chunk === null || chunk === undefined) return;
+      const str = typeof chunk === 'string' ? chunk : decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      pushText(str);
+    },
+    finish() {
+      const tail = decoder.end();
+      if (tail) pushText(tail);
+      return { header: headerBuf, body: bodyBuf, bodyTruncated };
+    },
+  };
+}
+
+function parseDispatchStdoutFields(headerText, bodyText = '') {
   const out = {
     status: '',
+    reason: '',
     dispatchId: '',
     sessionId: '',
     rootSessionId: '',
+    historySaved: null,
     response: '',
     error: '',
   };
-  const s = String(stdoutText || '');
+  const s = String(headerText || '').replace(/\r\n/g, '\n');
   const mSt = s.match(/\[model-council\][^\n]*\bstatus=([a-zA-Z0-9_-]+)/);
   if (mSt) out.status = mSt[1];
+  const mReason = s.match(/^reason:\s*(\S+)/m);
+  if (mReason) out.reason = mReason[1].trim();
   const mDid = s.match(/^dispatch_id:\s*(\S+)/m);
   if (mDid) out.dispatchId = mDid[1].trim();
   const mSid = s.match(/^session_id:\s*(\S+)/m);
   if (mSid) out.sessionId = mSid[1].trim();
   const mRoot = s.match(/^root_session_id:\s*(\S+)/m);
   if (mRoot) out.rootSessionId = mRoot[1].trim();
+  const mSaved = s.match(/^history_saved:\s*(true|false)\b/im);
+  if (mSaved) out.historySaved = mSaved[1].toLowerCase() === 'true';
   const mErr = s.match(/^error:\s*(.+)$/m);
   if (mErr) out.error = mErr[1].trim();
-  const marker = '--- CODEX RESPONSE ---\n';
-  const mIdx = s.indexOf(marker);
-  if (mIdx !== -1) {
-    out.response = s.slice(mIdx + marker.length).trim();
+  if (bodyText) {
+    out.response = String(bodyText).replace(/\r\n/g, '\n').trim();
+  } else {
+    const marker = '--- CODEX RESPONSE ---\n';
+    const mIdx = s.indexOf(marker);
+    if (mIdx !== -1) {
+      out.response = s.slice(mIdx + marker.length).trim();
+    }
   }
   return out;
 }
@@ -3031,7 +3287,7 @@ export function createBoardRetryController(deps = {}) {
   function startRetry(payload = {}) {
     const cid = String(payload.conversationId || '').trim();
     const did = String(payload.dispatchId || '').trim();
-    const allowWriteRetry = Boolean(payload.allowWriteRetry);
+    const allowWriteRetry = payload.allowWriteRetry === true;
     if (!isValidConversationId(cid)) {
       return { ok: false, error: '未识别到当前会话上下文，拒绝执行重试' };
     }
@@ -3116,15 +3372,20 @@ export function createBoardRetryController(deps = {}) {
     };
     inflightByConv.set(cid, entry);
 
-    let stdoutBuf = '';
+    const stdoutCollector = createStdoutTurnCollector();
+    const stderrDecoder = new StringDecoder('utf8');
     let stderrBuf = '';
-    const appendBounded = (cur, chunk, limit = 65536) => {
-      const next = cur + String(chunk || '');
+    const appendBounded = (cur, chunk, limit = 32768) => {
+      const str =
+        typeof chunk === 'string'
+          ? chunk
+          : stderrDecoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const next = cur + str;
       return next.length > limit ? next.slice(next.length - limit) : next;
     };
     if (child.stdout && typeof child.stdout.on === 'function') {
       child.stdout.on('data', (chunk) => {
-        stdoutBuf = appendBounded(stdoutBuf, chunk, 131072);
+        stdoutCollector.push(chunk);
       });
     }
     if (child.stderr && typeof child.stderr.on === 'function') {
@@ -3137,31 +3398,71 @@ export function createBoardRetryController(deps = {}) {
     const finishRetry = async (exitCode, spawnErr = null) => {
       if (settled) return;
       settled = true;
-      if (inflightByConv.get(cid) === entry) {
-        inflightByConv.delete(cid);
-      }
-      invalidateRuntimeCaches();
+      try {
+        stderrBuf += stderrDecoder.end();
+        const collected = stdoutCollector.finish();
+        invalidateRuntimeCaches();
 
-      if (spawnErr) {
-        lastOutcomeByConv.set(cid, {
-          id: token,
-          ts: now(),
-          ok: false,
-          status: 'error',
-          sourceDispatchId: did,
-          newDispatchId: '',
-          notified: false,
-          message: `重试启动失败：${formatFriendlyCliError(stderrBuf, spawnErr, '进程异常')}`,
-        });
-        return;
-      }
+        if (spawnErr) {
+          lastOutcomeByConv.set(cid, {
+            id: token,
+            ts: now(),
+            ok: false,
+            status: 'error',
+            sourceDispatchId: did,
+            newDispatchId: '',
+            notified: false,
+            message: `重试启动失败：${formatFriendlyCliError(stderrBuf, spawnErr, '进程异常')}`,
+          });
+          return;
+        }
 
-      const parsed = parseDispatchStdoutFields(stdoutBuf);
-      const newDid = parsed.dispatchId || '';
+        const parsed = parseDispatchStdoutFields(collected.header, collected.body);
+        const newDid = parsed.dispatchId || '';
 
-      if (exitCode === 0) {
-        const savedTurn =
-          (newDid && findSavedTurn(paths, newDid, cid)) || {
+        if (exitCode === 0) {
+          const rawSavedTurn = newDid ? findSavedTurn(paths, newDid, cid) : null;
+          // Only a confirmed completed record (`status === 'ok'` with non-empty response) may serve
+          // as a persisted handoff source; never mistake a pre-write error guard snapshot for success!
+          const verifiedSavedTurn =
+            rawSavedTurn &&
+            rawSavedTurn.status === 'ok' &&
+            Boolean(String(rawSavedTurn.response || '').trim())
+              ? rawSavedTurn
+              : null;
+          const historySaved = Boolean(verifiedSavedTurn) || parsed.historySaved === true;
+          const fallbackResp = parsed.response || '';
+          const effectiveResp =
+            (verifiedSavedTurn && String(verifiedSavedTurn.response || '').trim()) || fallbackResp;
+          const completeStdoutBody = Boolean(fallbackResp) && !collected.bodyTruncated;
+          const platformForBudget = deps.platform || process.platform;
+          const handoffBudget =
+            platformForBudget === 'win32'
+              ? MAX_HANDOFF_RESPONSE_CHARS_WIN32
+              : MAX_HANDOFF_RESPONSE_CHARS_POSIX;
+          const handoffTruncated = effectiveResp.length > handoffBudget;
+          const canNotifySuccess = Boolean(
+            newDid &&
+              (verifiedSavedTurn ||
+                (parsed.historySaved === true && Boolean(effectiveResp)) ||
+                (completeStdoutBody && !handoffTruncated))
+          );
+
+          if (!canNotifySuccess) {
+            lastOutcomeByConv.set(cid, {
+              id: token,
+              ts: now(),
+              ok: false,
+              status: 'incomplete_handoff',
+              sourceDispatchId: did,
+              newDispatchId: newDid,
+              notified: false,
+              message: 'GPT 执行已完成，但结果未能完整落盘或回传，请先核查面板记录后再继续（切勿盲目重复执行）',
+            });
+            return;
+          }
+
+          const handoffTurn = verifiedSavedTurn || {
             dispatchId: newDid,
             sessionId: parsed.sessionId || targetTurn.sessionId || '',
             rootSessionId: parsed.rootSessionId || targetGroup.rootSessionId || '',
@@ -3172,95 +3473,131 @@ export function createBoardRetryController(deps = {}) {
             effort: targetTurn.effort || targetGroup.effort || '',
             accountLabel: '',
             accountFp: '',
-            response: parsed.response || '',
+            response: effectiveResp,
           };
-        const handoffMsg = buildRetryHandoffMessage(did, savedTurn, getCliPrefix());
-        let notifyRes = { ok: false, error: 'notify_failed' };
-        try {
-          notifyRes = await notifyConversation(cid, handoffMsg, {
-            title: 'ModelCouncil 重试完成',
+          const handoffMsg = buildRetryHandoffMessage(did, handoffTurn, getCliPrefix(), {
+            historySaved,
+            platform: platformForBudget,
           });
-        } catch (nErr) {
-          notifyRes = { ok: false, error: formatFriendlyCliError('', nErr, '通知主会话失败') };
+          let notifyRes = { ok: false, argTooLong: false, error: 'notify_failed' };
+          try {
+            notifyRes = await notifyConversation(cid, handoffMsg, {
+              title: 'ModelCouncil 重试完成',
+            });
+          } catch (nErr) {
+            notifyRes = {
+              ok: false,
+              argTooLong: isDefiniteArgTooLongError(nErr, ''),
+              error: formatFriendlyCliError('', nErr, '通知主会话失败'),
+            };
+          }
+          // Compact fallback ONLY on definite arg-length / spawn-limit failure when history is confirmed saved
+          // (never re-send on ambiguous timeout where the first notification may already have been delivered).
+          if ((!notifyRes || !notifyRes.ok) && historySaved && Boolean(notifyRes && notifyRes.argTooLong)) {
+            const compactMsg = buildRetryHandoffMessage(did, handoffTurn, getCliPrefix(), {
+              historySaved: true,
+              compactOnly: true,
+              platform: platformForBudget,
+            });
+            try {
+              const fbRes = await notifyConversation(cid, compactMsg, {
+                title: 'ModelCouncil 重试完成',
+              });
+              if (fbRes && fbRes.ok) {
+                notifyRes = fbRes;
+              }
+            } catch {
+              // keep original failure
+            }
+          }
+          lastOutcomeByConv.set(cid, {
+            id: token,
+            ts: now(),
+            ok: true,
+            status: 'ok',
+            sourceDispatchId: did,
+            newDispatchId: newDid,
+            notified: Boolean(notifyRes && notifyRes.ok),
+            message:
+              notifyRes && notifyRes.ok
+                ? '重试完成，已自动通知左侧主会话继续'
+                : '重试执行已完成，但自动通知左侧主会话失败，请切回主会话继续（勿重复重试）',
+          });
+          return;
         }
+
+        if (exitCode === 10) {
+          lastOutcomeByConv.set(cid, {
+            id: token,
+            ts: now(),
+            ok: false,
+            status: 'quota_exhausted',
+            sourceDispatchId: did,
+            newDispatchId: newDid,
+            notified: false,
+            message: '当前账号额度仍已满，请先切换 Codex 账号后再点击重试',
+          });
+          return;
+        }
+
+        if (exitCode === 130) {
+          lastOutcomeByConv.set(cid, {
+            id: token,
+            ts: now(),
+            ok: false,
+            status: 'interrupted',
+            sourceDispatchId: did,
+            newDispatchId: newDid,
+            notified: false,
+            message: '已中止本次重试，可随时再次重试',
+          });
+          return;
+        }
+
+        if (exitCode === 11) {
+          const isQueueTimeout = parsed.reason === 'queue_timeout' || parsed.status === 'timeout';
+          lastOutcomeByConv.set(cid, {
+            id: token,
+            ts: now(),
+            ok: false,
+            status: isQueueTimeout ? 'queue_timeout' : 'busy',
+            sourceDispatchId: did,
+            newDispatchId: newDid,
+            notified: false,
+            message: isQueueTimeout
+              ? '该账号并发排队超时，请稍后重试或在设置中调高并发上限'
+              : '当前会话已有任务正在运行，请稍后再试',
+          });
+          return;
+        }
+
+        const failStatus = parsed.status || 'error';
+        const nonHeartbeatStderr = String(stderrBuf || '')
+          .split(/\r?\n/)
+          .filter((l) => !/\[model-council\]\s*(?:started\s+mode=|\[\+\d+s\]\s*state=)/i.test(l))
+          .join('\n')
+          .trim();
+        const detail = formatFriendlyCliError(parsed.error || nonHeartbeatStderr, null, '重试未完成');
         lastOutcomeByConv.set(cid, {
           id: token,
           ts: now(),
-          ok: true,
-          status: 'ok',
+          ok: false,
+          status: failStatus,
           sourceDispatchId: did,
           newDispatchId: newDid,
-          notified: Boolean(notifyRes && notifyRes.ok),
+          notified: false,
           message:
-            notifyRes && notifyRes.ok
-              ? '重试完成，已自动通知左侧主会话继续'
-              : '重试已完成，请切回左侧主会话继续',
+            failStatus === 'timeout'
+              ? '本次重试超时，已保留进度，可点击重试继续'
+              : failStatus === 'already_superseded'
+                ? '该轮次已由后续完成记录覆盖，无需重复重试'
+                : `重试未完成：${detail}`,
         });
-        return;
+      } finally {
+        if (inflightByConv.get(cid) === entry) {
+          inflightByConv.delete(cid);
+        }
       }
-
-      if (exitCode === 10) {
-        lastOutcomeByConv.set(cid, {
-          id: token,
-          ts: now(),
-          ok: false,
-          status: 'quota_exhausted',
-          sourceDispatchId: did,
-          newDispatchId: newDid,
-          notified: false,
-          message: '当前账号额度仍已满，请先切换 Codex 账号后再点击重试',
-        });
-        return;
-      }
-
-      if (exitCode === 130) {
-        lastOutcomeByConv.set(cid, {
-          id: token,
-          ts: now(),
-          ok: false,
-          status: 'interrupted',
-          sourceDispatchId: did,
-          newDispatchId: newDid,
-          notified: false,
-          message: '已中止本次重试，可随时再次重试',
-        });
-        return;
-      }
-
-      if (exitCode === 11) {
-        lastOutcomeByConv.set(cid, {
-          id: token,
-          ts: now(),
-          ok: false,
-          status: 'busy',
-          sourceDispatchId: did,
-          newDispatchId: '',
-          notified: false,
-          message: '当前会话已有任务正在运行，请稍后再试',
-        });
-        return;
-      }
-
-      const failStatus = parsed.status || 'error';
-      const nonHeartbeatStderr = String(stderrBuf || '')
-        .split(/\r?\n/)
-        .filter((l) => !/\[model-council\]\s*(?:started\s+mode=|\[\+\d+s\]\s*state=)/i.test(l))
-        .join('\n')
-        .trim();
-      const detail = formatFriendlyCliError(parsed.error || nonHeartbeatStderr, null, '重试未完成');
-      lastOutcomeByConv.set(cid, {
-        id: token,
-        ts: now(),
-        ok: false,
-        status: failStatus,
-        sourceDispatchId: did,
-        newDispatchId: newDid,
-        notified: false,
-        message:
-          failStatus === 'timeout'
-            ? '本次重试超时，已保留进度，可点击重试继续'
-            : `重试未完成：${detail}`,
-      });
     };
 
     if (typeof child.on === 'function') {
@@ -3368,12 +3705,12 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
 
   app.api(
     '/api/cancel-active',
-    (data) => {
+    async (data) => {
       const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
       if (!bound.ok) {
         return { ok: false, error: '请求会话标识与当前宿主会话不一致，已拒绝' };
       }
-      return cancelVerifiedActiveTurn(
+      return await cancelVerifiedActiveTurn(
         Object.assign({}, data || {}, { conversationId: bound.conversationId, enforceConversationScope: true })
       );
     },
