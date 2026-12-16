@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ModelCouncil (模型议会) — Official-direct Codex App-Server peer orchestrator for Antigravity (v4.6.0)."""
+"""ModelCouncil (模型议会) — Official-direct Codex App-Server peer orchestrator for Antigravity (v4.7.0)."""
 from __future__ import annotations
 
 import argparse
@@ -62,6 +62,9 @@ HISTORY_RETENTION_DAYS = 30
 HISTORY_COMPACT_INTERVAL_SEC = 12 * 3600
 HISTORY_COMPACT_GROWTH_BYTES = 2 * 1024 * 1024
 MAX_HISTORY_ROOTS = 120
+DEFAULT_ACCOUNT_CONCURRENCY = 1
+MAX_ACCOUNT_CONCURRENCY = 6
+ACCOUNT_FP_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 
 PROXY_ENV_KEYS = (
     "OPENAI_BASE_URL",
@@ -218,6 +221,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "secondary_model": "",
     "default_effort": "",  # "" (strategy default) | "low" | "medium" | "high" | "xhigh"
     "auto_sync_lifecycle": True,
+    "default_account_concurrency": DEFAULT_ACCOUNT_CONCURRENCY,
+    "account_concurrency": {},
 }
 
 
@@ -351,9 +356,41 @@ def _atomic_write_bytes(target_path: Path, payload: bytes, prefix: str) -> None:
         raise last_err
 
 
+def _is_valid_account_fp(raw_fp: Any) -> bool:
+    s = str(raw_fp or "").strip()
+    return bool(s and ACCOUNT_FP_SAFE_RE.match(s))
+
+
+def _parse_concurrency_limit(raw_val: Any, allow_zero: bool = False) -> int | None:
+    if isinstance(raw_val, bool) or raw_val is None:
+        return None
+    try:
+        v = int(raw_val)
+    except (TypeError, ValueError):
+        return None
+    if allow_zero and v == 0:
+        return 0
+    if 1 <= v <= MAX_ACCOUNT_CONCURRENCY:
+        return v
+    return None
+
+
+def get_account_concurrency_limit(settings: dict[str, Any] | None, account_fp: str = "") -> int:
+    cfg = settings if isinstance(settings, dict) else load_settings()
+    overrides = cfg.get("account_concurrency")
+    fp = str(account_fp or "").strip()
+    if fp and isinstance(overrides, dict) and fp in overrides:
+        ov = _parse_concurrency_limit(overrides.get(fp))
+        if ov is not None:
+            return ov
+    default_v = _parse_concurrency_limit(cfg.get("default_account_concurrency"))
+    return default_v if default_v is not None else DEFAULT_ACCOUNT_CONCURRENCY
+
+
 def load_settings() -> dict[str, Any]:
     _maybe_migrate_legacy_data_once()
     out = dict(DEFAULT_SETTINGS)
+    out["account_concurrency"] = {}
     if not SETTINGS_FILE.is_file():
         return out
     try:
@@ -369,6 +406,18 @@ def load_settings() -> dict[str, Any]:
                 out["default_effort"] = str(raw["default_effort"])
             if isinstance(raw.get("auto_sync_lifecycle"), bool):
                 out["auto_sync_lifecycle"] = raw["auto_sync_lifecycle"]
+            def_conc = _parse_concurrency_limit(raw.get("default_account_concurrency"))
+            if def_conc is not None:
+                out["default_account_concurrency"] = def_conc
+            raw_map = raw.get("account_concurrency")
+            if isinstance(raw_map, dict):
+                clean_map: dict[str, int] = {}
+                for k, v in raw_map.items():
+                    ks = str(k or "").strip()
+                    lv = _parse_concurrency_limit(v)
+                    if _is_valid_account_fp(ks) and lv is not None:
+                        clean_map[ks] = lv
+                out["account_concurrency"] = clean_map
     except Exception:
         pass
     return out
@@ -420,6 +469,62 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
         for k in ("strategy", "fixed_model", "secondary_model", "default_effort", "auto_sync_lifecycle"):
             if k in updates and updates[k] is not None:
                 cur[k] = updates[k]
+        if "default_account_concurrency" in updates and updates["default_account_concurrency"] is not None:
+            parsed_def = _parse_concurrency_limit(updates["default_account_concurrency"])
+            if parsed_def is None:
+                raise ValueError(
+                    f"default_account_concurrency must be an integer between 1 and {MAX_ACCOUNT_CONCURRENCY}"
+                )
+            cur["default_account_concurrency"] = parsed_def
+        if "account_concurrency" in updates and isinstance(updates["account_concurrency"], dict):
+            merged_map = dict(cur.get("account_concurrency") or {})
+            for k, v in updates["account_concurrency"].items():
+                ks = str(k or "").strip()
+                if not _is_valid_account_fp(ks):
+                    raise ValueError(f"Invalid account_fp in account_concurrency: {ks}")
+                if v is None or v == 0:
+                    merged_map.pop(ks, None)
+                else:
+                    lv = _parse_concurrency_limit(v)
+                    if lv is None:
+                        raise ValueError(
+                            f"account_concurrency limit for {ks} must be 0 (default) or 1..{MAX_ACCOUNT_CONCURRENCY}"
+                        )
+                    merged_map[ks] = lv
+            cur["account_concurrency"] = merged_map
+        if "set_account_concurrency" in updates and updates["set_account_concurrency"] is not None:
+            pair = updates["set_account_concurrency"]
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError("set_account_concurrency must be a (account_fp, limit) pair")
+            fp_k = str(pair[0] or "").strip()
+            if not _is_valid_account_fp(fp_k):
+                raise ValueError(f"Invalid account_fp: {fp_k}")
+            lim_v = _parse_concurrency_limit(pair[1], allow_zero=True)
+            if lim_v is None:
+                raise ValueError(f"account concurrency limit must be 0 (default) or 1..{MAX_ACCOUNT_CONCURRENCY}")
+            acct_map = dict(cur.get("account_concurrency") or {})
+            if lim_v == 0:
+                acct_map.pop(fp_k, None)
+            else:
+                acct_map[fp_k] = lim_v
+            cur["account_concurrency"] = acct_map
+        if "bump_account_concurrency" in updates and updates["bump_account_concurrency"] is not None:
+            bump_spec = updates["bump_account_concurrency"]
+            if isinstance(bump_spec, str):
+                bump_fp = bump_spec.strip()
+                min_lim = 0
+            elif isinstance(bump_spec, dict):
+                bump_fp = str(bump_spec.get("account_fp") or "").strip()
+                min_lim = int(bump_spec.get("min_limit") or 0)
+            else:
+                raise ValueError("Invalid bump_account_concurrency payload")
+            if not _is_valid_account_fp(bump_fp):
+                raise ValueError(f"Invalid account_fp for concurrency bump: {bump_fp}")
+            cur_eff = get_account_concurrency_limit(cur, bump_fp)
+            next_lim = min(MAX_ACCOUNT_CONCURRENCY, max(cur_eff + 1, min_lim))
+            acct_map = dict(cur.get("account_concurrency") or {})
+            acct_map[bump_fp] = next_lim
+            cur["account_concurrency"] = acct_map
         if cur["strategy"] not in ("auto", "balanced", "fixed"):
             cur["strategy"] = "auto"
         if cur["strategy"] == "fixed" and not str(cur.get("fixed_model") or "").strip():
@@ -621,6 +726,129 @@ def serial_dispatch_lock(
         if acquired:
             _release_os_lock(fd)
         os.close(fd)
+
+
+def _safe_account_lock_key(account_fp: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9_-]", "", str(account_fp or "").strip())[:32]
+    return s or "default"
+
+
+def account_gate_lock_file(account_fp: str) -> Path:
+    locks_dir = DATA_DIR / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    return locks_dir / f"acct-{_safe_account_lock_key(account_fp)}-gate.lock"
+
+
+def account_slot_lock_file(account_fp: str, slot_idx: int) -> Path:
+    locks_dir = DATA_DIR / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    return locks_dir / f"acct-{_safe_account_lock_key(account_fp)}-slot-{int(slot_idx)}.lock"
+
+
+@contextlib.contextmanager
+def _account_gate_lock(account_fp: str, timeout_sec: float = 5.0):
+    ensure_data_dir()
+    gate_path = account_gate_lock_file(account_fp)
+    fd = os.open(str(gate_path), os.O_CREAT | os.O_RDWR, 0o600)
+    t0 = time.monotonic()
+    acquired = False
+    try:
+        while True:
+            if _try_acquire_os_lock(fd):
+                acquired = True
+                break
+            waited = time.monotonic() - t0
+            if waited >= timeout_sec:
+                raise LockBusyError(gate_path, timeout_sec)
+            time.sleep(min(0.05, max(0.01, timeout_sec - waited)))
+        yield
+    finally:
+        if acquired:
+            _release_os_lock(fd)
+        os.close(fd)
+
+
+def try_acquire_account_slot(
+    account_fp: str,
+    limit: int,
+    dispatch_id: str,
+    bypass: bool = False,
+) -> tuple[dict[str, Any] | None, int, int]:
+    """Atomically probe per-account OS slot locks under a <2ms gate lock.
+    Lock DAG order: `dispatch-<conv>.lock` -> `acct-<fp>-gate.lock` -> `acct-<fp>-slot-k.lock` -> leaf locks.
+    Returns `(slot_handle_or_None, active_locked_count_before_us, effective_limit)`.
+    """
+    eff_limit = max(1, min(MAX_ACCOUNT_CONCURRENCY, int(limit or DEFAULT_ACCOUNT_CONCURRENCY)))
+    key = _safe_account_lock_key(account_fp)
+    with _account_gate_lock(key, timeout_sec=5.0):
+        locked_count = 0
+        candidate_fd: int | None = None
+        candidate_idx = -1
+        candidate_path: Path | None = None
+        try:
+            for i in range(MAX_ACCOUNT_CONCURRENCY):
+                sp = account_slot_lock_file(key, i)
+                fd = os.open(str(sp), os.O_CREAT | os.O_RDWR, 0o600)
+                if _try_acquire_os_lock(fd):
+                    if candidate_fd is None:
+                        candidate_fd = fd
+                        candidate_idx = i
+                        candidate_path = sp
+                    else:
+                        _release_os_lock(fd)
+                        os.close(fd)
+                else:
+                    os.close(fd)
+                    locked_count += 1
+
+            can_enter = bool(bypass) or (locked_count < eff_limit)
+            if can_enter:
+                if candidate_fd is not None:
+                    meta = (
+                        f"pid={os.getpid()} ts={int(time.time())} "
+                        f"dispatch_id={dispatch_id or 'turn'} account_fp={key} "
+                        f"slot={candidate_idx} bypass={int(bool(bypass))}\n"
+                    )
+                    _write_lock_metadata(candidate_fd, meta)
+                    handle = {
+                        "fd": candidate_fd,
+                        "slot_idx": candidate_idx,
+                        "path": candidate_path,
+                        "account_fp": key,
+                        "raw_account_fp": str(account_fp or "").strip(),
+                        "bypass": bool(bypass),
+                    }
+                    candidate_fd = None  # Ownership transferred to caller
+                    return handle, locked_count, eff_limit
+                return (
+                    {
+                        "fd": None,
+                        "slot_idx": -1,
+                        "path": None,
+                        "account_fp": key,
+                        "raw_account_fp": str(account_fp or "").strip(),
+                        "bypass": True,
+                    },
+                    locked_count,
+                    eff_limit,
+                )
+            return None, locked_count, eff_limit
+        finally:
+            if candidate_fd is not None:
+                _release_os_lock(candidate_fd)
+                with contextlib.suppress(OSError):
+                    os.close(candidate_fd)
+
+
+def release_account_slot(slot_handle: dict[str, Any] | None) -> None:
+    if not isinstance(slot_handle, dict):
+        return
+    fd = slot_handle.get("fd")
+    slot_handle["fd"] = None
+    if isinstance(fd, int):
+        _release_os_lock(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 @contextlib.contextmanager
@@ -1172,6 +1400,13 @@ def cancel_request_file_for_dispatch(dispatch_id: str) -> Path:
     return active_dir / f"cancel-{safe_did or 'none'}.req"
 
 
+def bypass_request_file_for_dispatch(dispatch_id: str) -> Path:
+    safe_did = re.sub(r"[^a-zA-Z0-9_-]", "", str(dispatch_id or ""))[:32]
+    active_dir = DATA_DIR / "active"
+    active_dir.mkdir(parents=True, exist_ok=True)
+    return active_dir / f"bypass-{safe_did or 'none'}.req"
+
+
 def gc_stale_runtime_files_opportunistic(now_ts: float | None = None) -> None:
     """Safe, lock-order-clean GC of orphaned .tmp files (>1h), cancel markers (>1h), and dead turn-*.json (>60s).
     MUST be called outside `history_file_lock`; never unlinks `.lock` files or overwrites lock metadata.
@@ -1202,7 +1437,7 @@ def gc_stale_runtime_files_opportunistic(now_ts: float | None = None) -> None:
         return
     with contextlib.suppress(OSError):
         for p in list(active_dir.iterdir()):
-            if p.name.startswith("cancel-") and p.name.endswith(".req"):
+            if p.name.startswith(("cancel-", "bypass-")) and p.name.endswith(".req"):
                 with contextlib.suppress(OSError):
                     if ref_ts - p.stat().st_mtime > 3600:
                         p.unlink(missing_ok=True)
@@ -1293,6 +1528,7 @@ def write_active_turn(state_obj: dict[str, Any], strict: bool = False) -> None:
         "partial_response",
         "activity",
         "account_label",
+        "queue_account_label",
         "workdir",
         "caller_model",
         "caller_effort",
@@ -1331,6 +1567,8 @@ def clear_active_turn(dispatch_id: str, agy_conv_id: str = "") -> None:
         _clear_active_file_if_matches(ACTIVE_TURN_FILE, dispatch_id)
     with contextlib.suppress(OSError):
         cancel_request_file_for_dispatch(dispatch_id).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        bypass_request_file_for_dispatch(dispatch_id).unlink(missing_ok=True)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -3241,7 +3479,16 @@ def detect_git_worktree(workdir: Path) -> tuple[bool, str]:
 def cmd_settings(args: argparse.Namespace) -> int:
     has_updates = any(
         getattr(args, k, None) is not None
-        for k in ("strategy", "fixed_model", "secondary_model", "default_effort", "auto_sync_lifecycle")
+        for k in (
+            "strategy",
+            "fixed_model",
+            "secondary_model",
+            "default_effort",
+            "auto_sync_lifecycle",
+            "default_concurrency",
+            "account_concurrency",
+            "bump_account_concurrency",
+        )
     )
     if has_updates:
         updates: dict[str, Any] = {}
@@ -3255,8 +3502,25 @@ def cmd_settings(args: argparse.Namespace) -> int:
             updates["default_effort"] = "" if args.default_effort == "auto" else args.default_effort
         if args.auto_sync_lifecycle is not None:
             updates["auto_sync_lifecycle"] = args.auto_sync_lifecycle == "true"
+        if getattr(args, "default_concurrency", None) is not None:
+            updates["default_account_concurrency"] = args.default_concurrency
+        if getattr(args, "account_concurrency", None) is not None:
+            acct_fp = str(getattr(args, "account_fp", None) or "").strip()
+            if not acct_fp:
+                raise ValueError("--account-fp is required when --account-concurrency is provided")
+            updates["set_account_concurrency"] = (acct_fp, args.account_concurrency)
+        bump_fp = str(getattr(args, "bump_account_concurrency", None) or "").strip()
+        if bump_fp:
+            updates["bump_account_concurrency"] = {
+                "account_fp": bump_fp,
+                "min_limit": int(getattr(args, "min_limit", 0) or 0),
+            }
         saved = save_settings(updates)
-        print(json.dumps({"ok": True, "settings": saved}, ensure_ascii=False))
+        res_obj: dict[str, Any] = {"ok": True, "settings": saved}
+        if bump_fp:
+            res_obj["bumped_account_fp"] = bump_fp
+            res_obj["bumped_limit"] = get_account_concurrency_limit(saved, bump_fp)
+        print(json.dumps(res_obj, ensure_ascii=False))
         return EXIT_OK
 
     print(json.dumps({"ok": True, "settings": load_settings()}, ensure_ascii=False))
@@ -3308,6 +3572,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(
         f"model_strategy: {settings['strategy']}"
         + (f" (fixed={settings['fixed_model']})" if settings["strategy"] == "fixed" else "")
+    )
+    eff_acct_conc = get_account_concurrency_limit(settings, snap.get("account_fp", ""))
+    print(
+        f"account_concurrency: {eff_acct_conc} "
+        f"(default={settings.get('default_account_concurrency', DEFAULT_ACCOUNT_CONCURRENCY)}, max={MAX_ACCOUNT_CONCURRENCY})"
     )
     if not snap.get("auth_ok", True) or not snap.get("rl_ok", True):
         err_msg = snap.get("auth_error") or snap.get("rl_error") or "probe_failed"
@@ -3903,122 +4172,317 @@ def dispatch_turn(
             print(f"error: {redact(err_msg)}")
             return fail_sid, fail_root, saved
 
+        slot_handle: dict[str, Any] | None = None
+        queue_waited_sec = 0.0
+        raw_queue_timeout = getattr(args, "queue_timeout", None)
+        queue_timeout_sec = 1800.0 if raw_queue_timeout is None else max(0.0, float(raw_queue_timeout))
+        queue_started_m: float | None = None
+        account_switch_retries = 0
         try:
-            sampled_at = time.time()
-            sampled_auth_sig = compute_codex_auth_sig()
-            try:
-                client_cm = AppServerClient(
-                    codex_bin,
-                    with_mcp=args.with_mcp,
-                    with_docs_mcp=args.with_docs_mcp,
-                    keep_notify=args.keep_notify,
-                )
-            except (TimeoutError, RuntimeError, OSError) as init_exc:
-                st_init = "timeout" if isinstance(init_exc, TimeoutError) else "error"
-                _record_preturn_failure(f"app-server start failed: {init_exc}", status_override=st_init)
-                return EXIT_ERROR
-
-            with client_cm as client:
-                try:
-                    r_acc = client.call("account/read", {})
-                    r_rl = client.call("account/rateLimits/read", {})
-                    catalog = fetch_full_model_catalog(client)
-                except (TimeoutError, RuntimeError, OSError) as probe_exc:
-                    st_probe = "timeout" if isinstance(probe_exc, TimeoutError) else "error"
-                    _record_preturn_failure(f"pre-flight RPC failed: {probe_exc}", status_override=st_probe)
-                    return EXIT_ERROR
-                post_init_auth_sig = compute_codex_auth_sig()
-                auth_stable_at_init = sampled_auth_sig == post_init_auth_sig
-
-                model, resolved_effort = select_model_and_effort_for_turn(
-                    requested_model=args.model,
-                    requested_effort=args.effort,
-                    mode_label=mode_label,
-                    sandbox=sandbox,
-                    has_images=has_images,
-                    catalog_items=catalog,
-                    settings=turn_settings,
-                    allow_model_fallback=allow_model_fallback,
-                )
-                # Native review/start does not accept `effort` param; do not claim an unverified effort
-                effective_effort = "" if review_target is not None else resolved_effort
-
-                pre_snap = evaluate_quota_snapshot(
-                    r_acc,
-                    r_rl,
-                    target_model=model,
-                    catalog_items=catalog,
-                    direct_clean=audit["direct_clean"],
-                    checked_at=sampled_at,
-                    auth_sig=sampled_auth_sig,
-                )
-                if not pre_snap.get("auth_ok", True):
-                    print(
-                        f"[model-council] authentication error ({pre_snap.get('auth_error')}): "
-                        "verify Codex login before dispatching.",
-                        file=sys.stderr,
-                    )
-                    return EXIT_ERROR
-                if pre_snap.get("rl_ok", True) and auth_stable_at_init:
-                    save_quota_cache(pre_snap, expected_auth_sig=sampled_auth_sig)
-
-                active_payload["model"] = model
-                active_payload["effort"] = effective_effort
-                active_payload["account_fp"] = pre_snap.get("account_fp", "")
-                active_payload["account_label"] = pre_snap.get("account_label", "")
-                active_payload["plan_type"] = pre_snap.get("plan_type", "")
-
-                if pre_snap["exhausted"]:
-                    blocked_sid = resume_session_id or f"blocked-{int(time.time() * 1000)}"
-                    root_sid = str(inherit_root_session_id or prev_meta.get("root_session_id") or blocked_sid)
-                    q_hist_saved = False
-                    if not args.ephemeral and not skip_preflight_quota_history:
-                        verified_wd = (
-                            str(workdir)
-                            if (not resume_session_id or explicit_cd)
-                            else (str(hist_workdir) if hist_workdir else "")
+            with contextlib.ExitStack() as _turn_client_stack:
+                while True:
+                    turn_settings = load_settings()
+                    sampled_at = time.time()
+                    sampled_auth_sig = compute_codex_auth_sig()
+                    try:
+                        client = _turn_client_stack.enter_context(
+                            AppServerClient(
+                                codex_bin,
+                                with_mcp=args.with_mcp,
+                                with_docs_mcp=args.with_docs_mcp,
+                                keep_notify=args.keep_notify,
+                            )
                         )
-                        q_rec: dict[str, Any] = {
-                            "dispatch_id": dispatch_id,
-                            "mode": mode_label,
-                            "phase": phase,
-                            "status": "quota_exhausted",
-                            "turn_started": False,
-                            "session_id": blocked_sid,
-                            "root_session_id": root_sid,
-                            "parent_session_id": None,
-                            "agy_conversation_id": agy_conv_id,
-                            "title": title,
-                            "title_explicit": bool(explicit_title),
-                            "workdir": verified_wd,
-                            "workdir_verified": bool(verified_wd),
-                            "caller_model": caller_model,
-                            "caller_effort": caller_effort,
-                            "model": model,
-                            "effort": effective_effort,
-                            "sandbox": sandbox,
-                            "account_fp": pre_snap["account_fp"],
-                            "account_label": pre_snap.get("account_label", ""),
-                            "account_workspace": pre_snap.get("account_workspace", ""),
-                            "plan_type": pre_snap["plan_type"],
-                            "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
-                            "context_files": context_metas,
-                            "elapsed_sec": round(time.monotonic() - t0, 1),
-                            "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
-                            "response": "",
-                            "error": ", ".join(pre_snap["exhausted_reasons"]),
-                        }
-                        q_rec.update(_extra_retry_fields())
-                        q_hist_saved = append_history_record(q_rec)
-                    print_quota_exhausted_banner(
-                        pre_snap,
-                        session_id=resume_session_id or "none",
-                        model=model,
-                        dispatch_id=dispatch_id,
-                        root_session_id=root_sid,
-                        history_saved=q_hist_saved if not args.ephemeral else None,
+                    except (TimeoutError, RuntimeError, OSError) as init_exc:
+                        st_init = "timeout" if isinstance(init_exc, TimeoutError) else "error"
+                        _record_preturn_failure(f"app-server start failed: {init_exc}", status_override=st_init)
+                        return EXIT_ERROR
+
+                    try:
+                        r_acc = client.call("account/read", {})
+                        r_rl = client.call("account/rateLimits/read", {})
+                        catalog = fetch_full_model_catalog(client)
+                    except (TimeoutError, RuntimeError, OSError) as probe_exc:
+                        st_probe = "timeout" if isinstance(probe_exc, TimeoutError) else "error"
+                        _record_preturn_failure(f"pre-flight RPC failed: {probe_exc}", status_override=st_probe)
+                        return EXIT_ERROR
+                    post_init_auth_sig = compute_codex_auth_sig()
+                    auth_stable_at_init = sampled_auth_sig == post_init_auth_sig
+
+                    model, resolved_effort = select_model_and_effort_for_turn(
+                        requested_model=args.model,
+                        requested_effort=args.effort,
+                        mode_label=mode_label,
+                        sandbox=sandbox,
+                        has_images=has_images,
+                        catalog_items=catalog,
+                        settings=turn_settings,
+                        allow_model_fallback=allow_model_fallback,
                     )
-                    return EXIT_QUOTA_EXHAUSTED
+                    # Native review/start does not accept `effort` param; do not claim an unverified effort
+                    effective_effort = "" if review_target is not None else resolved_effort
+
+                    pre_snap = evaluate_quota_snapshot(
+                        r_acc,
+                        r_rl,
+                        target_model=model,
+                        catalog_items=catalog,
+                        direct_clean=audit["direct_clean"],
+                        checked_at=sampled_at,
+                        auth_sig=sampled_auth_sig,
+                    )
+                    if not pre_snap.get("auth_ok", True):
+                        print(
+                            f"[model-council] authentication error ({pre_snap.get('auth_error')}): "
+                            "verify Codex login before dispatching.",
+                            file=sys.stderr,
+                        )
+                        return EXIT_ERROR
+                    if pre_snap.get("rl_ok", True) and auth_stable_at_init:
+                        save_quota_cache(pre_snap, expected_auth_sig=sampled_auth_sig)
+
+                    active_payload["model"] = model
+                    active_payload["effort"] = effective_effort
+                    active_payload["account_fp"] = pre_snap.get("account_fp", "")
+                    active_payload["account_label"] = pre_snap.get("account_label", "")
+                    active_payload["plan_type"] = pre_snap.get("plan_type", "")
+
+                    if pre_snap["exhausted"]:
+                        blocked_sid = resume_session_id or f"blocked-{int(time.time() * 1000)}"
+                        root_sid = str(inherit_root_session_id or prev_meta.get("root_session_id") or blocked_sid)
+                        q_hist_saved = False
+                        if not args.ephemeral and not skip_preflight_quota_history:
+                            verified_wd = (
+                                str(workdir)
+                                if (not resume_session_id or explicit_cd)
+                                else (str(hist_workdir) if hist_workdir else "")
+                            )
+                            q_rec: dict[str, Any] = {
+                                "dispatch_id": dispatch_id,
+                                "mode": mode_label,
+                                "phase": phase,
+                                "status": "quota_exhausted",
+                                "turn_started": False,
+                                "session_id": blocked_sid,
+                                "root_session_id": root_sid,
+                                "parent_session_id": None,
+                                "agy_conversation_id": agy_conv_id,
+                                "title": title,
+                                "title_explicit": bool(explicit_title),
+                                "workdir": verified_wd,
+                                "workdir_verified": bool(verified_wd),
+                                "caller_model": caller_model,
+                                "caller_effort": caller_effort,
+                                "model": model,
+                                "effort": effective_effort,
+                                "sandbox": sandbox,
+                                "account_fp": pre_snap["account_fp"],
+                                "account_label": pre_snap.get("account_label", ""),
+                                "account_workspace": pre_snap.get("account_workspace", ""),
+                                "plan_type": pre_snap["plan_type"],
+                                "images": [Path(i).name for i in (getattr(args, "image", None) or [])],
+                                "context_files": context_metas,
+                                "elapsed_sec": round(time.monotonic() - t0, 1),
+                                "prompt": prompt_text or f"[review:{json.dumps(review_target, ensure_ascii=False)}]",
+                                "response": "",
+                                "error": ", ".join(pre_snap["exhausted_reasons"]),
+                            }
+                            q_rec.update(_extra_retry_fields())
+                            q_hist_saved = append_history_record(q_rec)
+                        print_quota_exhausted_banner(
+                            pre_snap,
+                            session_id=resume_session_id or "none",
+                            model=model,
+                            dispatch_id=dispatch_id,
+                            root_session_id=root_sid,
+                            history_saved=q_hist_saved if not args.ephemeral else None,
+                        )
+                        return EXIT_QUOTA_EXHAUSTED
+
+                    acct_fp = str(pre_snap.get("account_fp") or "").strip()
+                    acct_key = _safe_account_lock_key(acct_fp)
+                    acct_disp = str(pre_snap.get("account_label") or (f"#{acct_fp}" if acct_fp else "当前账号"))
+
+                    if slot_handle is not None and slot_handle.get("account_fp") == acct_key:
+                        break
+                    if slot_handle is not None:
+                        release_account_slot(slot_handle)
+                        slot_handle = None
+                        account_switch_retries += 1
+                        if account_switch_retries > 5:
+                            _record_preturn_failure(
+                                "Codex account changed repeatedly while acquiring concurrency slot",
+                                status_override="error",
+                                snap_obj=pre_snap,
+                                model_name=model,
+                                eff_name=effective_effort,
+                            )
+                            return EXIT_ERROR
+
+                    eff_limit = get_account_concurrency_limit(turn_settings, acct_fp)
+                    bypass_path = None if args.ephemeral else bypass_request_file_for_dispatch(dispatch_id)
+                    cancel_q_path = None if args.ephemeral else cancel_request_file_for_dispatch(dispatch_id)
+                    bypass_now = False
+                    if bypass_path is not None and bypass_path.exists():
+                        with contextlib.suppress(OSError):
+                            bypass_path.unlink(missing_ok=True)
+                        bypass_now = True
+
+                    slot_handle, busy_count, eff_limit = try_acquire_account_slot(
+                        acct_fp, eff_limit, dispatch_id, bypass=bypass_now
+                    )
+                    if slot_handle is not None:
+                        break
+
+                    # Account concurrency slots are full: close idle app-server before entering queue wait
+                    _turn_client_stack.close()
+                    if queue_started_m is None:
+                        queue_started_m = time.monotonic()
+                        queued_epoch = time.time()
+                    else:
+                        queued_epoch = float(active_payload.get("queued_at") or time.time())
+
+                    if queue_timeout_sec <= 0.0:
+                        _record_preturn_failure(
+                            f"account concurrency full ({busy_count}/{eff_limit}) for {acct_disp} and queue_timeout=0",
+                            status_override="timeout",
+                            snap_obj=pre_snap,
+                            model_name=model,
+                            eff_name=effective_effort,
+                        )
+                        return EXIT_LOCK_BUSY
+
+                    q_activity = f"账号 {acct_disp} 并发已满（{busy_count}/{eff_limit}），排队等待空槽位…"
+                    if not args.ephemeral:
+                        active_payload["state"] = "queued"
+                        active_payload["activity"] = q_activity
+                        active_payload["queue_account_fp"] = acct_fp
+                        active_payload["queue_account_label"] = acct_disp
+                        active_payload["queue_limit"] = eff_limit
+                        active_payload["queue_active_count"] = busy_count
+                        active_payload["queued_at"] = queued_epoch
+                        write_active_turn(active_payload)
+                    print(
+                        f"[model-council] queued dispatch_id={dispatch_id} account={acct_disp} "
+                        f"concurrency={busy_count}/{eff_limit}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+                    last_q_busy = busy_count
+                    last_q_limit = eff_limit
+                    next_q_hb = time.monotonic() + 15.0
+                    reprobe_due_to_auth_switch = False
+                    try:
+                        while True:
+                            if cancel_q_path is not None and cancel_q_path.exists():
+                                raise KeyboardInterrupt("cooperative_cancel_requested")
+
+                            if compute_codex_auth_sig() != sampled_auth_sig:
+                                reprobe_due_to_auth_switch = True
+                                print(
+                                    f"[model-council] account switch detected while queued (dispatch_id={dispatch_id}); re-probing…",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+
+                            bypass_now = False
+                            if bypass_path is not None and bypass_path.exists():
+                                with contextlib.suppress(OSError):
+                                    bypass_path.unlink(missing_ok=True)
+                                bypass_now = True
+
+                            fresh_settings = load_settings()
+                            eff_limit = get_account_concurrency_limit(fresh_settings, acct_fp)
+                            slot_handle, busy_count, eff_limit = try_acquire_account_slot(
+                                acct_fp, eff_limit, dispatch_id, bypass=bypass_now
+                            )
+                            if slot_handle is not None:
+                                queue_waited_sec = round(time.monotonic() - queue_started_m, 1)
+                                start_msg = (
+                                    "已插队启动，正在重新连接官方 Codex App-Server…"
+                                    if bypass_now
+                                    else "已获取并发槽位，正在连接官方 Codex App-Server…"
+                                )
+                                if not args.ephemeral:
+                                    for qk in (
+                                        "queue_account_fp",
+                                        "queue_account_label",
+                                        "queue_limit",
+                                        "queue_active_count",
+                                        "queued_at",
+                                    ):
+                                        active_payload.pop(qk, None)
+                                    active_payload["state"] = "starting"
+                                    active_payload["activity"] = start_msg
+                                    write_active_turn(active_payload)
+                                print(
+                                    f"[model-council] dequeued dispatch_id={dispatch_id} waited={queue_waited_sec:.1f}s "
+                                    f"bypass={str(bypass_now).lower()}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+
+                            now_q = time.monotonic()
+                            waited_q = now_q - queue_started_m
+                            if waited_q >= queue_timeout_sec:
+                                _record_preturn_failure(
+                                    f"account concurrency queue timeout after {waited_q:.0f}s "
+                                    f"(account={acct_disp}, active={busy_count}/{eff_limit})",
+                                    status_override="timeout",
+                                    snap_obj=pre_snap,
+                                    model_name=model,
+                                    eff_name=effective_effort,
+                                )
+                                return EXIT_LOCK_BUSY
+
+                            if busy_count != last_q_busy or eff_limit != last_q_limit:
+                                last_q_busy = busy_count
+                                last_q_limit = eff_limit
+                                q_activity = f"账号 {acct_disp} 并发已满（{busy_count}/{eff_limit}），排队等待空槽位…"
+                                if not args.ephemeral:
+                                    active_payload["queue_active_count"] = busy_count
+                                    active_payload["queue_limit"] = eff_limit
+                                    active_payload["activity"] = q_activity
+                                    write_active_turn(active_payload)
+
+                            if now_q >= next_q_hb:
+                                next_q_hb = now_q + 15.0
+                                if not args.ephemeral:
+                                    write_active_turn(active_payload)
+                                print(
+                                    f"[model-council] [+{int(waited_q)}s] state=queued · {q_activity}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+
+                            time.sleep(min(0.35, max(0.05, queue_timeout_sec - waited_q)))
+                    except KeyboardInterrupt:
+                        print(
+                            f"[model-council] mode={mode_label} status=interrupted elapsed={time.monotonic() - t0:.1f}s"
+                        )
+                        print(f"dispatch_id: {dispatch_id}")
+                        print("[model-council] interrupted while queued", file=sys.stderr)
+                        return 130
+
+                    if reprobe_due_to_auth_switch and not args.ephemeral:
+                        for qk in (
+                            "queue_account_fp",
+                            "queue_account_label",
+                            "queue_limit",
+                            "queue_active_count",
+                            "queued_at",
+                        ):
+                            active_payload.pop(qk, None)
+                        active_payload["state"] = "starting"
+                        active_payload["activity"] = "检测到账号切换，正在重新校验并发槽位…"
+                        write_active_turn(active_payload)
+
+                # Reset turn execution timer if we waited in queue so elapsed_sec reflects actual execution
+                if queue_waited_sec > 0:
+                    t0 = time.monotonic()
 
                 forked_from_parent = False
                 tid = ""
@@ -4660,6 +5124,8 @@ def dispatch_turn(
                 print(f"session_id: {tid}")
                 print(f"root_session_id: {root_sid}")
                 print(f"dispatch_id: {dispatch_id}")
+                if queue_waited_sec > 0:
+                    print(f"queue_wait_sec: {queue_waited_sec:.1f}")
                 if retried_from_dispatch_id:
                     print(f"retried_from_dispatch_id: {retried_from_dispatch_id}")
                 if forked_from_parent:
@@ -4701,6 +5167,8 @@ def dispatch_turn(
         finally:
             if not args.ephemeral:
                 clear_active_turn(dispatch_id, agy_conv_id=agy_conv_id)
+            if slot_handle is not None:
+                release_account_slot(slot_handle)
 
 
 def cmd_discuss(args: argparse.Namespace) -> int:
@@ -6038,6 +6506,7 @@ def cmd_retry(args: argparse.Namespace) -> int:
         timeout=getattr(args, "timeout", None),
         idle_timeout=float(getattr(args, "idle_timeout", 600.0) or 600.0),
         lock_timeout=float(getattr(args, "lock_timeout", 30.0) or 30.0),
+        queue_timeout=getattr(args, "queue_timeout", 1800.0),
         with_docs_mcp=bool(spec.get("with_docs_mcp", False)),
         with_mcp=bool(spec.get("with_mcp", False)),
         keep_notify=bool(spec.get("keep_notify", False)),
@@ -6188,6 +6657,12 @@ def add_common_flags(p: argparse.ArgumentParser) -> None:
         help="Abort turn after this many seconds without thread-scoped progress events (default: 600s; soft warning at 180s)",
     )
     p.add_argument("--lock-timeout", type=float, default=90.0, help="Max wait for serial dispatch lock")
+    p.add_argument(
+        "--queue-timeout",
+        type=float,
+        default=1800.0,
+        help="Max wait in seconds when per-account concurrency slots are full (default: 1800s; 0 fails immediately)",
+    )
     p.add_argument("--with-docs-mcp", action="store_true", help="Enable context7/openaiDeveloperDocs MCPs")
     p.add_argument("--with-mcp", action="store_true", help="Keep all configured MCP servers enabled")
     p.add_argument("--keep-notify", action="store_true", help="Keep desktop turn-ended sound/notify hook")
@@ -6198,7 +6673,7 @@ def add_common_flags(p: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="ModelCouncil (模型议会) official-direct Codex peer orchestrator for Antigravity (v4.6.0)"
+        description="ModelCouncil (模型议会) official-direct Codex peer orchestrator for Antigravity (v4.7.0)"
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -6219,6 +6694,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--auto-sync-lifecycle",
         choices=["true", "false"],
         help="Enable/disable automatic archive & hide sync with Antigravity conversations",
+    )
+    p_set.add_argument(
+        "--default-concurrency",
+        type=int,
+        help=f"Default max concurrent GPT sessions per account (1..{MAX_ACCOUNT_CONCURRENCY})",
+    )
+    p_set.add_argument(
+        "--account-fp",
+        help="Target account fingerprint for --account-concurrency override",
+    )
+    p_set.add_argument(
+        "--account-concurrency",
+        type=int,
+        help=f"Per-account concurrency override (0=follow default, 1..{MAX_ACCOUNT_CONCURRENCY})",
+    )
+    p_set.add_argument(
+        "--bump-account-concurrency",
+        help="Atomically raise concurrency limit for this account_fp by +1 (or up to --min-limit, capped at max)",
+    )
+    p_set.add_argument(
+        "--min-limit",
+        type=int,
+        default=0,
+        help=f"Optional minimum target limit when using --bump-account-concurrency (1..{MAX_ACCOUNT_CONCURRENCY})",
     )
     p_set.set_defaults(func=cmd_settings)
 
@@ -6361,6 +6860,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--timeout", type=float, default=None, help="Max turn duration override in seconds")
     p_ret.add_argument("--idle-timeout", type=float, default=600.0, help="Stream idle timeout in seconds")
     p_ret.add_argument("--lock-timeout", type=float, default=30.0, help="Max wait for serial dispatch lock")
+    p_ret.add_argument(
+        "--queue-timeout",
+        type=float,
+        default=1800.0,
+        help="Max wait in seconds when per-account concurrency slots are full",
+    )
     p_ret.add_argument(
         "--allow-write-retry",
         action="store_true",

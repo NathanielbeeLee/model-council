@@ -1,5 +1,5 @@
 /**
- * ModelCouncil Board (模型议会 v4.6.0) — In-Antigravity Minimalist Sidecar Backend.
+ * ModelCouncil Board (模型议会 v4.7.0) — In-Antigravity Minimalist Sidecar Backend.
  */
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -20,8 +20,11 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
-const UI_VERSION = '4.6.0';
+const UI_VERSION = '4.7.0';
 const HISTORY_RETENTION_SEC = 30 * 86400;
+export const DEFAULT_ACCOUNT_CONCURRENCY = 1;
+export const MAX_ACCOUNT_CONCURRENCY = 6;
+const ACCOUNT_FP_SAFE_RE = /^[A-Za-z0-9_-]{3,64}$/;
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const V1_REALM_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -73,7 +76,32 @@ export const DEFAULT_SETTINGS = Object.freeze({
   secondary_model: '',
   default_effort: '',
   auto_sync_lifecycle: true,
+  default_account_concurrency: DEFAULT_ACCOUNT_CONCURRENCY,
+  account_concurrency: Object.freeze({}),
 });
+
+export function parseConcurrencyLimit(rawVal, allowZero = false) {
+  if (typeof rawVal === 'boolean' || rawVal === null || rawVal === undefined || rawVal === '') {
+    return null;
+  }
+  const n = Number(rawVal);
+  if (!Number.isInteger(n)) return null;
+  if (allowZero && n === 0) return 0;
+  if (n >= 1 && n <= MAX_ACCOUNT_CONCURRENCY) return n;
+  return null;
+}
+
+export function getAccountConcurrencyLimit(settings, accountFp = '') {
+  const cfg = settings && typeof settings === 'object' ? settings : DEFAULT_SETTINGS;
+  const fp = String(accountFp || '').trim();
+  const map = cfg.account_concurrency;
+  if (fp && map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, fp)) {
+    const ov = parseConcurrencyLimit(map[fp]);
+    if (ov !== null) return ov;
+  }
+  const def = parseConcurrencyLimit(cfg.default_account_concurrency);
+  return def !== null ? def : DEFAULT_ACCOUNT_CONCURRENCY;
+}
 
 export function resolveDataPaths(overrideDir) {
   const envDir = process.env.MODEL_COUNCIL_DATA_DIR || process.env.CODEX_ORCHESTRATOR_DATA_DIR;
@@ -354,7 +382,7 @@ export function readQuota(paths = resolveDataPaths()) {
 }
 
 export function readSettings(paths = resolveDataPaths()) {
-  const out = { ...DEFAULT_SETTINGS };
+  const out = { ...DEFAULT_SETTINGS, account_concurrency: {} };
   if (!existsSync(paths.settingsFile)) return out;
   try {
     const raw = JSON.parse(readFileSync(paths.settingsFile, 'utf-8'));
@@ -371,6 +399,21 @@ export function readSettings(paths = resolveDataPaths()) {
       }
       if (typeof raw.auto_sync_lifecycle === 'boolean') {
         out.auto_sync_lifecycle = raw.auto_sync_lifecycle;
+      }
+      const defConc = parseConcurrencyLimit(raw.default_account_concurrency);
+      if (defConc !== null) {
+        out.default_account_concurrency = defConc;
+      }
+      if (raw.account_concurrency && typeof raw.account_concurrency === 'object' && !Array.isArray(raw.account_concurrency)) {
+        const cleanMap = {};
+        for (const [k, v] of Object.entries(raw.account_concurrency)) {
+          const ks = String(k || '').trim();
+          const lv = parseConcurrencyLimit(v);
+          if (ACCOUNT_FP_SAFE_RE.test(ks) && lv !== null) {
+            cleanMap[ks] = lv;
+          }
+        }
+        out.account_concurrency = cleanMap;
       }
     }
   } catch {
@@ -939,16 +982,25 @@ function parseSingleActiveFile(activeFilePath, lockFilePath, knownDispatchIds, p
   const partialSig = partialResponse
     ? `${partialResponse.length}:${createHash('sha256').update(partialResponse).digest('hex').slice(0, 12)}`
     : '0';
+  const liveStateStr = String(obj.state || 'working');
+  const queueLimitRaw = Number(obj.queue_limit || 0);
+  const queueActiveRaw = Number(obj.queue_active_count);
 
   return {
     dispatchId: did,
     pid,
     mode,
     phase: String(obj.phase || defaultPhaseForMode(mode, sbx)),
-    state: String(obj.state || 'working'),
+    state: liveStateStr,
     activity: String(obj.activity || 'GPT 正在处理任务…'),
     streamIdleSec: reportedStreamIdle,
-    waitingLong: reportedStreamIdle >= 30,
+    waitingLong: liveStateStr !== 'queued' && reportedStreamIdle >= 30,
+    queueAccountFp: String(obj.queue_account_fp || '').trim(),
+    queueAccountLabel: String(obj.queue_account_label || '').trim(),
+    queueLimit: Number.isFinite(queueLimitRaw) && queueLimitRaw > 0 ? Math.floor(queueLimitRaw) : 0,
+    queueActiveCount:
+      Number.isFinite(queueActiveRaw) && queueActiveRaw >= 0 ? Math.floor(queueActiveRaw) : 0,
+    queuedAt: Number(obj.queued_at || 0),
     sessionId: String(obj.session_id || ''),
     rootSessionId: String(obj.root_session_id || obj.session_id || ''),
     retriedFromDispatchId: String(obj.retried_from_dispatch_id || ''),
@@ -1113,6 +1165,11 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
       partialResponse: activeTurn.partialResponse,
       partialSig: activeTurn.partialSig || String((activeTurn.partialResponse || '').length),
       liveActivity: liveActivityText,
+      queueAccountFp: activeTurn.queueAccountFp || '',
+      queueAccountLabel: activeTurn.queueAccountLabel || '',
+      queueLimit: activeTurn.queueLimit || 0,
+      queueActiveCount: activeTurn.queueActiveCount || 0,
+      queuedAt: activeTurn.queuedAt || 0,
       response: fallbackResponse,
       error: '',
       retriedFromDispatchId: activeTurn.retriedFromDispatchId || '',
@@ -1187,6 +1244,11 @@ export function mergeActiveTurnIntoSessions(baseSessions, activeTurn, quota) {
     partialResponse: activeTurn.partialResponse,
     partialSig: activeTurn.partialSig || String((activeTurn.partialResponse || '').length),
     liveActivity: liveActivityText,
+    queueAccountFp: activeTurn.queueAccountFp || '',
+    queueAccountLabel: activeTurn.queueAccountLabel || '',
+    queueLimit: activeTurn.queueLimit || 0,
+    queueActiveCount: activeTurn.queueActiveCount || 0,
+    queuedAt: activeTurn.queuedAt || 0,
     response: fallbackResponse,
     error: '',
     retriedFromDispatchId: activeTurn.retriedFromDispatchId || '',
@@ -1323,6 +1385,114 @@ export function isQuotaMatchingAuthSig(quotaObj, authSig) {
   return !quotaObj.auth_sig;
 }
 
+export function computeConcurrencySnapshot(
+  allLiveTurns = [],
+  settings = DEFAULT_SETTINGS,
+  quota = null,
+  currentActiveTurn = null
+) {
+  const cfg = settings && typeof settings === 'object' ? settings : DEFAULT_SETTINGS;
+  const overrides =
+    cfg.account_concurrency && typeof cfg.account_concurrency === 'object'
+      ? cfg.account_concurrency
+      : {};
+  const defaultLimit =
+    parseConcurrencyLimit(cfg.default_account_concurrency) || DEFAULT_ACCOUNT_CONCURRENCY;
+
+  const byFp = new Map();
+  let totalRunning = 0;
+  let totalQueued = 0;
+
+  for (const t of Array.isArray(allLiveTurns) ? allLiveTurns : []) {
+    if (!t || typeof t !== 'object') continue;
+    const isQueued = t.state === 'queued';
+    const fp = String((isQueued ? t.queueAccountFp || t.accountFp : t.accountFp) || '').trim();
+    const key = fp || 'unknown';
+    const lbl = String((isQueued ? t.queueAccountLabel || t.accountLabel : t.accountLabel) || '').trim();
+    if (!byFp.has(key)) {
+      byFp.set(key, {
+        accountFp: fp,
+        accountLabel: lbl || (fp ? `#${fp}` : '当前账号'),
+        running: 0,
+        queued: 0,
+        limit: getAccountConcurrencyLimit(cfg, fp),
+        hasOverride: Boolean(fp && Object.prototype.hasOwnProperty.call(overrides, fp)),
+      });
+    }
+    const entry = byFp.get(key);
+    if (lbl && (!entry.accountLabel || entry.accountLabel.startsWith('#'))) {
+      entry.accountLabel = lbl;
+    }
+    if (isQueued) {
+      entry.queued += 1;
+      totalQueued += 1;
+    } else {
+      entry.running += 1;
+      totalRunning += 1;
+    }
+  }
+
+  const quotaFp = quota && quota.account_fp ? String(quota.account_fp).trim() : '';
+  const quotaLbl =
+    quota && (quota.account_label || quota.account_email)
+      ? String(quota.account_label || quota.account_email).trim()
+      : '';
+  const actFp =
+    currentActiveTurn && currentActiveTurn.state === 'queued'
+      ? String(currentActiveTurn.queueAccountFp || currentActiveTurn.accountFp || '').trim()
+      : String((currentActiveTurn && currentActiveTurn.accountFp) || '').trim();
+  const actLbl =
+    currentActiveTurn && currentActiveTurn.state === 'queued'
+      ? String(currentActiveTurn.queueAccountLabel || currentActiveTurn.accountLabel || '').trim()
+      : String((currentActiveTurn && currentActiveTurn.accountLabel) || '').trim();
+
+  const currentAccountFp =
+    currentActiveTurn && currentActiveTurn.state === 'queued' && actFp
+      ? actFp
+      : quotaFp || actFp || '';
+  const curEntry = currentAccountFp ? byFp.get(currentAccountFp) : null;
+  const currentAccountLabel =
+    (currentAccountFp && currentAccountFp === quotaFp && quotaLbl) ||
+    (currentAccountFp && currentAccountFp === actFp && actLbl) ||
+    (curEntry && curEntry.accountLabel) ||
+    (currentAccountFp ? `#${currentAccountFp}` : '');
+
+  const currentAccountLimit = getAccountConcurrencyLimit(cfg, currentAccountFp);
+  const currentAccountHasOverride = Boolean(
+    currentAccountFp && Object.prototype.hasOwnProperty.call(overrides, currentAccountFp)
+  );
+  const currentAccountRunning = curEntry ? curEntry.running : 0;
+  const currentAccountQueued = curEntry ? curEntry.queued : 0;
+
+  const byAccount = Array.from(byFp.values()).sort((a, b) => {
+    if (a.accountFp === currentAccountFp && b.accountFp !== currentAccountFp) return -1;
+    if (b.accountFp === currentAccountFp && a.accountFp !== currentAccountFp) return 1;
+    return b.running + b.queued - (a.running + a.queued);
+  });
+
+  return {
+    totalRunning,
+    totalQueued,
+    defaultLimit,
+    maxLimit: MAX_ACCOUNT_CONCURRENCY,
+    currentAccountFp,
+    currentAccountLabel,
+    currentAccountRunning,
+    currentAccountQueued,
+    currentAccountLimit,
+    currentAccountHasOverride,
+    byAccount,
+  };
+}
+
+function formatConcurrencySig(c) {
+  if (!c) return '0:0';
+  const accts = Array.isArray(c.byAccount)
+    ? c.byAccount.map((a) => `${a.accountFp || 'u'}=${a.running}/${a.queued}/${a.limit}`).join(',')
+    : '';
+  return `${c.totalRunning}:${c.totalQueued}:${c.currentAccountFp}:${c.currentAccountRunning}:${c.currentAccountQueued}:${c.currentAccountLimit}:${c.defaultLimit}:${accts}`;
+}
+
 export function buildBoardState(
   clientEtag = '',
   paths = resolveDataPaths(),
@@ -1360,12 +1530,15 @@ export function buildBoardState(
           : 'none'
       }`
     : '';
+  const allLiveTurns = listAllLiveActiveTurns(knownDispatchIds, paths, pidCheck);
   const sharedMetaSig = `${quotaStat}|${settingsStat}|${currentAuthSig}`;
 
   if (strictScope || convId) {
     if (!isValidConversationId(convId)) {
+      const concurrency = computeConcurrencySnapshot(allLiveTurns, settings, effectiveQuota, null);
+      const concSig = formatConcurrencySig(concurrency);
       const emptyEtag = createHash('sha256')
-        .update(`${UI_VERSION}|conv:none|${sharedMetaSig}`)
+        .update(`${UI_VERSION}|conv:none|${sharedMetaSig}|${concSig}`)
         .digest('hex')
         .slice(0, 20);
       if (clientEtag && clientEtag === emptyEtag) {
@@ -1390,6 +1563,7 @@ export function buildBoardState(
         cliPrefix,
         quota: effectiveQuota,
         settings,
+        concurrency,
         activeTurn: null,
         sessions: [],
         totalTurns: 0,
@@ -1410,10 +1584,12 @@ export function buildBoardState(
     const activeTurn = stripInternalActiveFields(
       readActiveTurnForConversation(convId, knownDispatchIds, paths, pidCheck)
     );
+    const concurrency = computeConcurrencySnapshot(allLiveTurns, settings, effectiveQuota, activeTurn);
+    const concSig = formatConcurrencySig(concurrency);
     const activeSig = activeTurn
-      ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
+      ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.queueActiveCount || 0}/${activeTurn.queueLimit || 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
       : 'idle';
-    const etagInput = `${UI_VERSION}|conv:${convId}|${sharedMetaSig}|${scopedHistorySig}|${activeSig}${retrySig ? `|${retrySig}` : ''}`;
+    const etagInput = `${UI_VERSION}|conv:${convId}|${sharedMetaSig}|${scopedHistorySig}|${activeSig}|${concSig}${retrySig ? `|${retrySig}` : ''}`;
     const etag = createHash('sha256')
       .update(etagInput)
       .digest('hex')
@@ -1444,6 +1620,7 @@ export function buildBoardState(
       cliPrefix,
       quota: effectiveQuota,
       settings,
+      concurrency,
       activeTurn,
       retryStatus,
       sessions,
@@ -1453,12 +1630,14 @@ export function buildBoardState(
   }
 
   const activeTurn = stripInternalActiveFields(readActiveTurn(knownDispatchIds, paths, pidCheck));
+  const concurrency = computeConcurrencySnapshot(allLiveTurns, settings, effectiveQuota, activeTurn);
+  const concSig = formatConcurrencySig(concurrency);
   const activeSig = activeTurn
-    ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
+    ? `${activeTurn.dispatchId}:${activeTurn.state}:${activeTurn.activity}:${activeTurn.waitingLong ? 1 : 0}:${activeTurn.queueActiveCount || 0}/${activeTurn.queueLimit || 0}:${activeTurn.sessionId}:${activeTurn.model}:${activeTurn.effort}:${activeTurn.callerModel}:${activeTurn.callerEffort}:${activeTurn.partialSig || activeTurn.partialResponse.length}`
     : 'idle';
   const unscopedExpirySig = `${allVisibleSessions.length}:${totalTurns}`;
   const etag = createHash('sha256')
-    .update(`${UI_VERSION}|${diskSig}|${unscopedExpirySig}|${currentAuthSig}|${activeSig}${retrySig ? `|${retrySig}` : ''}`)
+    .update(`${UI_VERSION}|${diskSig}|${unscopedExpirySig}|${currentAuthSig}|${activeSig}|${concSig}${retrySig ? `|${retrySig}` : ''}`)
     .digest('hex')
     .slice(0, 20);
 
@@ -1484,6 +1663,7 @@ export function buildBoardState(
     cliPrefix,
     quota: effectiveQuota,
     settings,
+    concurrency,
     activeTurn,
     retryStatus,
     sessions,
@@ -1611,6 +1791,35 @@ async function updateBoardSettings(payload = {}) {
   if (payload.auto_sync_lifecycle !== undefined) {
     args.push('--auto-sync-lifecycle', payload.auto_sync_lifecycle ? 'true' : 'false');
   }
+  if (payload.default_account_concurrency !== undefined) {
+    const defLim = parseConcurrencyLimit(payload.default_account_concurrency);
+    if (defLim === null) {
+      return { ok: false, error: `默认并发数必须为 1–${MAX_ACCOUNT_CONCURRENCY} 的整数` };
+    }
+    args.push('--default-concurrency', String(defLim));
+  }
+  if (payload.account_concurrency_limit !== undefined) {
+    const acctFp = String(payload.account_concurrency_fp || '').trim();
+    if (!ACCOUNT_FP_SAFE_RE.test(acctFp)) {
+      return { ok: false, error: '无效的账号标识，无法保存专属并发设置' };
+    }
+    const acctLim = parseConcurrencyLimit(payload.account_concurrency_limit, true);
+    if (acctLim === null) {
+      return { ok: false, error: `账号并发数必须为 0（跟随默认）或 1–${MAX_ACCOUNT_CONCURRENCY}` };
+    }
+    args.push('--account-fp', acctFp, '--account-concurrency', String(acctLim));
+  }
+  if (payload.bump_account_fp !== undefined) {
+    const bumpFp = String(payload.bump_account_fp || '').trim();
+    if (!ACCOUNT_FP_SAFE_RE.test(bumpFp)) {
+      return { ok: false, error: '无效的账号标识，无法调高并发上限' };
+    }
+    args.push('--bump-account-concurrency', bumpFp);
+    const minLim = parseConcurrencyLimit(payload.min_limit);
+    if (minLim !== null) {
+      args.push('--min-limit', String(minLim));
+    }
+  }
 
   const { code, stdout, stderr, err } = await execDispatchScript(args, 10000);
   cachedSettingsKey = '';
@@ -1627,7 +1836,11 @@ async function updateBoardSettings(payload = {}) {
     // fallback to readSettings()
   }
   const settings = (parsed && parsed.settings) || readSettings();
-  return { ok: true, settings };
+  return {
+    ok: true,
+    settings,
+    bumpedLimit: parsed && typeof parsed.bumped_limit === 'number' ? parsed.bumped_limit : null,
+  };
 }
 
 let settingsWriteChain = Promise.resolve();
@@ -2450,6 +2663,138 @@ export function cancelVerifiedActiveTurn(
   return { ok: true, dispatchId: active.dispatchId, pid: active.pid };
 }
 
+export async function handleQueuedTurnAction(
+  payload = {},
+  paths = resolveDataPaths(),
+  pidCheck = isPidAlive,
+  deps = {}
+) {
+  const action = String(payload.action || '').trim();
+  if (action !== 'bump_and_start' && action !== 'bypass_once') {
+    return { ok: false, error: '不支持的排队操作类型' };
+  }
+  const reqDid = String(payload.dispatchId || '').trim();
+  const reqConv = String(payload.conversationId || '').trim();
+  const enforceScope = Boolean(payload.enforceConversationScope || reqConv);
+  if (enforceScope && !isValidConversationId(reqConv)) {
+    return { ok: false, error: '未识别到当前会话上下文，拒绝执行排队操作' };
+  }
+
+  const active = enforceScope
+    ? readActiveTurnForConversation(reqConv, new Set(), paths, pidCheck)
+    : readActiveTurn(new Set(), paths, pidCheck);
+  if (!active || !active.pid) {
+    return { ok: false, error: '当前会话没有排队中的协同任务' };
+  }
+  if (!reqDid || !active.dispatchId || reqDid !== active.dispatchId) {
+    return { ok: false, error: '该排队任务已变化或调度标识不匹配' };
+  }
+
+  const targetLockFile = active._lockFilePath || paths.lockFile;
+  if (!targetLockFile || !existsSync(targetLockFile)) {
+    return { ok: false, error: '未检测到活动调度锁' };
+  }
+  const lockRaw = readLockMetadataSafe(targetLockFile);
+  if (!lockRaw) {
+    return { ok: false, error: '读取调度锁失败' };
+  }
+  const mPid = lockRaw.match(/\bpid=(\d+)/);
+  const mDid = lockRaw.match(/\bdispatch_id=([^\s]+)/);
+  if (!mPid || Number(mPid[1]) !== active.pid || !mDid || mDid[1] !== active.dispatchId) {
+    return { ok: false, error: '调度锁校验未通过，拒绝操作' };
+  }
+
+  if (active.state !== 'queued') {
+    return { ok: true, alreadyStarted: true, dispatchId: active.dispatchId, message: '该任务已开始执行' };
+  }
+
+  const writeBypassMarker = () => {
+    const safeDid = String(active.dispatchId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    if (!safeDid || !paths.activeDir) {
+      throw new Error('无效的调度标识，无法写入插队标记');
+    }
+    mkdirSync(paths.activeDir, { recursive: true });
+    writeFileSync(join(paths.activeDir, `bypass-${safeDid}.req`), `${Date.now()}\n`, 'utf-8');
+  };
+
+  if (action === 'bypass_once') {
+    try {
+      writeBypassMarker();
+    } catch (err) {
+      return { ok: false, error: formatFriendlyCliError('', err, '写入插队标记失败') };
+    }
+    invalidateRuntimeCaches();
+    return {
+      ok: true,
+      action: 'bypass_once',
+      dispatchId: active.dispatchId,
+      message: '已仅本次插队启动，正在连接 Codex…',
+    };
+  }
+
+  // action === 'bump_and_start'
+  const accountFp = String(active.queueAccountFp || active.accountFp || '').trim();
+  if (!ACCOUNT_FP_SAFE_RE.test(accountFp)) {
+    try {
+      writeBypassMarker();
+    } catch (err) {
+      return { ok: false, error: formatFriendlyCliError('', err, '启动排队任务失败') };
+    }
+    invalidateRuntimeCaches();
+    return {
+      ok: true,
+      action: 'bypass_once',
+      dispatchId: active.dispatchId,
+      message: '已立即启动排队任务，正在连接 Codex…',
+    };
+  }
+
+  const allLive = listAllLiveActiveTurns(new Set(), paths, pidCheck);
+  const liveRunningOnAcct = allLive.filter(
+    (t) => t && t.state !== 'queued' && String(t.accountFp || '').trim() === accountFp
+  ).length;
+  const observedRunning = Math.max(liveRunningOnAcct, Number(active.queueActiveCount || 0));
+  const minLimit = Math.min(MAX_ACCOUNT_CONCURRENCY, Math.max(2, observedRunning + 1));
+
+  const updateSettingsFn =
+    typeof deps.updateSettings === 'function'
+      ? deps.updateSettings
+      : (p) => enqueueBoardSettingsUpdate(p);
+  const saveRes = await updateSettingsFn({
+    bump_account_fp: accountFp,
+    min_limit: minLimit,
+  });
+  if (!saveRes || !saveRes.ok) {
+    return { ok: false, error: (saveRes && saveRes.error) || '调高并发上限失败' };
+  }
+
+  const newLimit =
+    typeof saveRes.bumpedLimit === 'number'
+      ? saveRes.bumpedLimit
+      : getAccountConcurrencyLimit(saveRes.settings, accountFp);
+  const atMaxCeiling = observedRunning >= newLimit;
+  if (atMaxCeiling) {
+    try {
+      writeBypassMarker();
+    } catch (err) {
+      return { ok: false, error: formatFriendlyCliError('', err, '已达最大并发上限且插队标记写入失败') };
+    }
+  }
+  invalidateRuntimeCaches();
+  return {
+    ok: true,
+    action: 'bump_and_start',
+    dispatchId: active.dispatchId,
+    accountFp,
+    newLimit,
+    atMaxCeiling,
+    settings: saveRes.settings,
+    message: atMaxCeiling
+      ? `该账号并发上限已达最大值（${MAX_ACCOUNT_CONCURRENCY}），已立即插队启动本轮`
+      : `已将该账号并发上限调高至 ${newLimit}，正在立即启动…`,
+  };
+}
+
 const MAX_HANDOFF_RESPONSE_CHARS = 24000;
 const RETRY_OUTCOME_TTL_MS = 5 * 60 * 1000;
 
@@ -3044,6 +3389,20 @@ if (process.env.COUNCIL_BOARD_TEST !== '1' && process.env.CODEX_BOARD_TEST !== '
       }
       return retryController.startRetry(
         Object.assign({}, data || {}, { conversationId: bound.conversationId })
+      );
+    },
+    'POST'
+  );
+
+  app.api(
+    '/api/queue-action',
+    async (data) => {
+      const bound = resolveBoundConversationId(data && data.conversationId, app.config.conversationId);
+      if (!bound.ok) {
+        return { ok: false, error: '请求会话标识与当前宿主会话不一致，已拒绝' };
+      }
+      return await handleQueuedTurnAction(
+        Object.assign({}, data || {}, { conversationId: bound.conversationId, enforceConversationScope: true })
       );
     },
     'POST'

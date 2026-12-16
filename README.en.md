@@ -7,7 +7,7 @@
 **Heterogeneous Dual-Model Peer Debate, Consensus Co-Design & Adversarial Review Plugin for Google Antigravity**
 
 [![CI](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml/badge.svg)](https://github.com/NathanielbeeLee/model-council/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-4.6.0-4f46e5.svg)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-4.7.0-4f46e5.svg)](./CHANGELOG.md)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0d9488.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-15803d.svg)](./LICENSE)
 
@@ -33,7 +33,7 @@ Instead of treating GPT as a one-way task dump, **ModelCouncil** establishes a `
 ## Key Features
 
 0. **Session-Scoped Opt-In, Per-Conversation Record Isolation & Smart Routing**
-   - **Strict Per-Conversation Isolation**: Each Antigravity conversation sees only its own council discussions, live in-flight status, and consensus records—parallel conversations never leak history or block each other's dispatch locks.
+   - **Strict Per-Conversation Isolation & Per-Account Concurrency Control**: Each Antigravity conversation sees only its own council discussions, live in-flight status, and consensus records—while crash-safe per-account OS slot locks control max concurrent GPT sessions independently per account (default `1`, configurable globally and per account up to `6` in `⚙` settings; different accounts never block each other). The board topbar displays live running/queued session counts across open conversations without leaking cross-conversation content, and queued turns provide **Start Now (Limit +1)** and **Bypass Once** controls right inside the panel.
    - **OFF by Default in Every New Conversation**: Never calls GPT or consumes quota unless you opt in within that conversation.
    - **Enable Once, Auto-Route Thereafter**: Type `/model-council` (at the start or mid-conversation) or ask to discuss/review with GPT to enable ModelCouncil for that conversation. Subsequent turns automatically convene GPT for substantive design, research, high-risk/cross-module coding, and pre-delivery review while answering simple Q&A and trivial edits directly. Say *"skip GPT this turn"* to bypass once, or *"disable ModelCouncil"* to turn it off for the rest of the session.
 

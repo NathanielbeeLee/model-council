@@ -2441,6 +2441,338 @@ class CodexDispatchV23Tests(unittest.TestCase):
         finally:
             p_slow.communicate(timeout=10)
 
+    def test_v47_per_account_concurrency_queue_bump_bypass_and_account_isolation(self) -> None:
+        conv_a = "11111111-4700-4111-8111-111111111111"
+        conv_b = "22222222-4700-4222-8222-222222222222"
+        conv_c = "33333333-4700-4333-8333-333333333333"
+
+        codex_home = self.td / "v47_codex_home"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        auth_file = codex_home / "auth.json"
+        auth_file.write_text('{"account":"acct_a"}\n', encoding="utf-8")
+
+        gates_dir = self.td / "v47_gates"
+        gates_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_codex = self.td / "fake_codex_v47.py"
+        fake_codex.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import json, os, sys, time
+                from pathlib import Path
+
+                if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+                    print("codex-cli 0.177.1")
+                    sys.exit(0)
+
+                def read_active_acct():
+                    override = os.environ.get("V47_FORCE_ACCT", "").strip()
+                    if override:
+                        return override
+                    ch = os.environ.get("CODEX_HOME", "")
+                    if ch:
+                        af = Path(ch) / "auth.json"
+                        if af.is_file():
+                            try:
+                                return str(json.loads(af.read_text(encoding="utf-8")).get("account") or "acct_a")
+                            except Exception:
+                                pass
+                    return "acct_a"
+
+                def send(obj):
+                    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+                    sys.stdout.flush()
+
+                gate_path = os.environ.get("V47_WAIT_GATE", "").strip()
+                tseq = 1
+                for raw in sys.stdin:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    msg = json.loads(raw)
+                    mid = msg.get("id")
+                    meth = msg.get("method")
+                    params = msg.get("params") or {}
+                    if mid is None:
+                        continue
+                    acct = read_active_acct()
+                    if meth == "initialize":
+                        send({"id": mid, "result": {"serverInfo": {"name": "fake-v47"}}})
+                    elif meth == "account/read":
+                        email = "a@example.com" if acct == "acct_a" else "b@example.com"
+                        send({"id": mid, "result": {"account": {"email": email, "planType": "team"}}})
+                    elif meth == "account/rateLimits/read":
+                        send({
+                            "id": mid,
+                            "result": {
+                                "ordinaryUsageAllowed": True,
+                                "rateLimits": {
+                                    "limitId": "codex",
+                                    "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": int(time.time()) + 3600},
+                                    "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": int(time.time()) + 86400},
+                                },
+                            },
+                        })
+                    elif meth == "model/list":
+                        send({"id": mid, "result": {"data": [{"id": "gpt-6.3-astra", "supportedReasoningEfforts": ["high"]}]}})
+                    elif meth == "thread/start":
+                        tid = f"01a27000-0000-7000-8000-{os.getpid() % 100000:05d}{tseq:07d}"
+                        tseq += 1
+                        send({"id": mid, "result": {"thread": {"id": tid}}})
+                    elif meth == "thread/name/set":
+                        send({"id": mid, "result": {}})
+                    elif meth == "turn/start":
+                        tid = params["threadId"]
+                        send({"id": mid, "result": {"turn": {"id": "turn-1"}}})
+                        if gate_path:
+                            gp = Path(gate_path)
+                            deadline = time.time() + 18.0
+                            while not gp.exists() and time.time() < deadline:
+                                time.sleep(0.05)
+                        send({"method": "item/completed", "params": {"threadId": tid, "turnId": "turn-1", "item": {"type": "agentMessage", "phase": "final_answer", "text": f"DONE_ON_{acct}"}}})
+                        send({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}}})
+                    else:
+                        send({"id": mid, "result": {}})
+                """
+            ),
+            encoding="utf-8",
+        )
+
+        def wait_active_state(conv_id: str, pred, timeout_s: float = 10.0) -> dict[str, Any]:
+            af = cd.active_file_for_conversation(conv_id)
+            deadline = time.monotonic() + timeout_s
+            last = None
+            while time.monotonic() < deadline:
+                if af.is_file():
+                    try:
+                        obj = json.loads(af.read_text(encoding="utf-8"))
+                        last = obj
+                        if pred(obj):
+                            return obj
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            self.fail(f"Timed out waiting for active state on {conv_id}; last={last}")
+
+        def spawn_turn(conv_id: str, prompt: str, *, gate: Path | None = None, force_acct: str = "", extra_args: list[str] | None = None):
+            env = self._subproc_env(
+                CODEX_CLI_PATH=str(fake_codex),
+                CODEX_HOME=str(codex_home),
+                ANTIGRAVITY_CONVERSATION_ID=conv_id,
+            )
+            if gate is not None:
+                env["V47_WAIT_GATE"] = str(gate)
+            if force_acct:
+                env["V47_FORCE_ACCT"] = force_acct
+            cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "discuss",
+                "-C",
+                str(self.td),
+                *(extra_args or []),
+                prompt,
+            ]
+            return subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+        # 0) Default settings check
+        s0 = cd.load_settings()
+        self.assertEqual(s0["default_account_concurrency"], 1)
+        self.assertEqual(s0["account_concurrency"], {})
+
+        # 1) Same account serial queueing (default=1) + Different account isolation (Account B runs in parallel!)
+        gate1 = gates_dir / "gate1.go"
+        p1 = spawn_turn(conv_a, "Turn 1 on acct_a", gate=gate1)
+        try:
+            a1 = wait_active_state(conv_a, lambda o: o.get("state") == "reasoning")
+            fp_a = str(a1.get("account_fp") or "")
+            self.assertTrue(fp_a)
+
+            p2 = spawn_turn(conv_b, "Turn 2 queued on acct_a")
+            try:
+                a2 = wait_active_state(conv_b, lambda o: o.get("state") == "queued")
+                self.assertEqual(a2.get("queue_account_fp"), fp_a)
+                self.assertEqual(a2.get("queue_limit"), 1)
+                self.assertEqual(a2.get("queue_active_count"), 1)
+
+                # Account B must NOT be blocked while Account A is 1/1 + 1 queued!
+                p_b_iso = spawn_turn(conv_c, "Turn 3 parallel on acct_b", force_acct="acct_b")
+                out_b, err_b = p_b_iso.communicate(timeout=12)
+                self.assertEqual(p_b_iso.returncode, cd.EXIT_OK, out_b + err_b)
+                self.assertIn("DONE_ON_acct_b", out_b)
+
+                # Release Turn 1 -> Turn 2 must automatically dequeue and succeed!
+                gate1.write_text("go\n", encoding="utf-8")
+                out1, err1 = p1.communicate(timeout=12)
+                self.assertEqual(p1.returncode, cd.EXIT_OK, out1 + err1)
+                out2, err2 = p2.communicate(timeout=12)
+                self.assertEqual(p2.returncode, cd.EXIT_OK, out2 + err2)
+                self.assertIn("DONE_ON_acct_a", out2)
+                self.assertIn("queue_wait_sec:", out2)
+            finally:
+                if p2.poll() is None:
+                    p2.kill()
+                    p2.communicate(timeout=5)
+        finally:
+            gate1.write_text("go\n", encoding="utf-8")
+            if p1.poll() is None:
+                p1.kill()
+                p1.communicate(timeout=5)
+
+        # 2) Bump-and-start (`settings --bump-account-concurrency <fp_a>`) wakes queued turn while Turn 4 is still running!
+        gate4 = gates_dir / "gate4.go"
+        p4 = spawn_turn(conv_a, "Turn 4 holds slot 0", gate=gate4)
+        try:
+            wait_active_state(conv_a, lambda o: o.get("state") == "reasoning")
+            p5 = spawn_turn(conv_b, "Turn 5 queued then bumped")
+            try:
+                wait_active_state(conv_b, lambda o: o.get("state") == "queued")
+                r_bump = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT_DIR / "council_dispatch.py"),
+                        "settings",
+                        "--bump-account-concurrency",
+                        fp_a,
+                        "--min-limit",
+                        "2",
+                    ],
+                    env=self._subproc_env(),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=10,
+                )
+                self.assertEqual(r_bump.returncode, cd.EXIT_OK, r_bump.stdout + r_bump.stderr)
+                bump_json = json.loads(r_bump.stdout.strip())
+                self.assertEqual(bump_json["bumped_limit"], 2)
+                self.assertEqual(cd.load_settings()["account_concurrency"].get(fp_a), 2)
+
+                # Turn 5 must finish while Turn 4 is STILL held by gate4!
+                out5, err5 = p5.communicate(timeout=12)
+                self.assertEqual(p5.returncode, cd.EXIT_OK, out5 + err5)
+                self.assertIn("DONE_ON_acct_a", out5)
+                self.assertIsNone(p4.poll(), "Turn 4 must still be running when bumped Turn 5 finishes")
+            finally:
+                if p5.poll() is None:
+                    p5.kill()
+                    p5.communicate(timeout=5)
+        finally:
+            gate4.write_text("go\n", encoding="utf-8")
+            p4.communicate(timeout=12)
+
+        # Reset fp_a back to default (0 clears override -> limit = 1)
+        r_reset = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_DIR / "council_dispatch.py"),
+                "settings",
+                "--account-fp",
+                fp_a,
+                "--account-concurrency",
+                "0",
+            ],
+            env=self._subproc_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=10,
+        )
+        self.assertEqual(r_reset.returncode, cd.EXIT_OK, r_reset.stdout + r_reset.stderr)
+        self.assertNotIn(fp_a, cd.load_settings()["account_concurrency"])
+
+        # 3) One-time bypass (`bypass-<did>.req`) starts Turn 7 without raising saved limit, AND Turn 7 occupies a slot so Turn 8 waits!
+        gate6 = gates_dir / "gate6.go"
+        gate7 = gates_dir / "gate7.go"
+        p6 = spawn_turn(conv_a, "Turn 6 holds slot 0", gate=gate6)
+        try:
+            wait_active_state(conv_a, lambda o: o.get("state") == "reasoning")
+            p7 = spawn_turn(conv_b, "Turn 7 one-time bypass", gate=gate7)
+            try:
+                a7 = wait_active_state(conv_b, lambda o: o.get("state") == "queued")
+                did7 = str(a7["dispatch_id"])
+                cd.bypass_request_file_for_dispatch(did7).write_text("1\n", encoding="utf-8")
+                wait_active_state(conv_b, lambda o: o.get("state") == "reasoning")
+                self.assertEqual(cd.get_account_concurrency_limit(cd.load_settings(), fp_a), 1, "bypass_once must NOT alter saved limit")
+
+                p8 = spawn_turn(conv_c, "Turn 8 waits for both Turn 6 and bypassed Turn 7")
+                try:
+                    a8 = wait_active_state(conv_c, lambda o: o.get("state") == "queued")
+                    self.assertEqual(a8.get("queue_active_count"), 2)
+                    self.assertEqual(a8.get("queue_limit"), 1)
+
+                    # Release Turn 6 ONLY -> Turn 8 must STILL stay queued because bypassed Turn 7 holds slot-1 (1 >= 1)
+                    gate6.write_text("go\n", encoding="utf-8")
+                    p6.communicate(timeout=12)
+                    time.sleep(0.8)
+                    a8_after6 = json.loads(cd.active_file_for_conversation(conv_c).read_text(encoding="utf-8"))
+                    self.assertEqual(a8_after6.get("state"), "queued", "Turn 8 must still wait while bypassed Turn 7 holds a slot")
+                    self.assertEqual(a8_after6.get("queue_active_count"), 1)
+
+                    # Release Turn 7 -> Turn 8 automatically wakes and completes!
+                    gate7.write_text("go\n", encoding="utf-8")
+                    p7.communicate(timeout=12)
+                    out8, err8 = p8.communicate(timeout=12)
+                    self.assertEqual(p8.returncode, cd.EXIT_OK, out8 + err8)
+                    self.assertIn("DONE_ON_acct_a", out8)
+                finally:
+                    if p8.poll() is None:
+                        p8.kill()
+                        p8.communicate(timeout=5)
+            finally:
+                gate7.write_text("go\n", encoding="utf-8")
+                if p7.poll() is None:
+                    p7.kill()
+                    p7.communicate(timeout=5)
+        finally:
+            gate6.write_text("go\n", encoding="utf-8")
+            if p6.poll() is None:
+                p6.kill()
+                p6.communicate(timeout=5)
+
+        # 4) --queue-timeout 0 fast-fail, cooperative cancel while queued, and auth.json switch wakeup!
+        gate9 = gates_dir / "gate9.go"
+        p9 = spawn_turn(conv_a, "Turn 9 holds acct_a", gate=gate9)
+        try:
+            wait_active_state(conv_a, lambda o: o.get("state") == "reasoning")
+
+            # --queue-timeout 0 exits 11 immediately
+            p_qt0 = spawn_turn(conv_b, "Turn 10 immediate queue timeout", extra_args=["--queue-timeout", "0"])
+            out10, err10 = p_qt0.communicate(timeout=12)
+            self.assertEqual(p_qt0.returncode, cd.EXIT_LOCK_BUSY, out10 + err10)
+            self.assertIn("history_saved: true", out10)
+
+            # Cooperative cancel while queued exits 130 cleanly
+            p11 = spawn_turn(conv_b, "Turn 11 cancel while queued")
+            try:
+                a11 = wait_active_state(conv_b, lambda o: o.get("state") == "queued")
+                cd.cancel_request_file_for_dispatch(str(a11["dispatch_id"])).write_text("1\n", encoding="utf-8")
+                out11, err11 = p11.communicate(timeout=12)
+                self.assertEqual(p11.returncode, 130, out11 + err11)
+            finally:
+                if p11.poll() is None:
+                    p11.kill()
+                    p11.communicate(timeout=5)
+
+            # Account switch while queued wakes Turn 12 onto acct_b immediately while Turn 9 is still running on acct_a!
+            p12 = spawn_turn(conv_c, "Turn 12 wakes on account switch")
+            try:
+                wait_active_state(conv_c, lambda o: o.get("state") == "queued")
+                time.sleep(0.05)
+                auth_file.write_text('{"account":"acct_b","switched":true}\n', encoding="utf-8")
+                out12, err12 = p12.communicate(timeout=12)
+                self.assertEqual(p12.returncode, cd.EXIT_OK, out12 + err12)
+                self.assertIn("DONE_ON_acct_b", out12)
+                self.assertIsNone(p9.poll(), "Turn 9 on acct_a must still be running when Turn 12 finishes on acct_b")
+            finally:
+                if p12.poll() is None:
+                    p12.kill()
+                    p12.communicate(timeout=5)
+        finally:
+            gate9.write_text("go\n", encoding="utf-8")
+            p9.communicate(timeout=12)
+
 
 if __name__ == "__main__":
     unittest.main()

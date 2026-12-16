@@ -9,7 +9,7 @@ description: >-
   task complexity alone, quoted examples, plugin usage questions, OpenAI SDK coding, or subagents.
 ---
 
-# ModelCouncil · 模型议会 (v4.6 · Seamless Breakpoint Recovery & One-Click Board Retry Edition)
+# ModelCouncil · 模型议会 (v4.7 · Per-Account Concurrency Control & Seamless Recovery Edition)
 
 ## 0. Mandatory Session-Scoped Activation Gate
 
@@ -24,7 +24,7 @@ This skill is **session-scoped and OPT-IN ONLY** (governed by `rules/AGENTS.md`)
 
 - **Official App-Server Dispatcher**: Resolve `scripts/council_dispatch.py` relative to this `SKILL.md` directory (default global install: `"$HOME/.gemini/config/plugins/model-council/skills/model-council/scripts/council_dispatch.py"`).
 - **In-Antigravity Peer Council Board**: `[模型议会](sidecar://model-council/council_board/)`
-  - Minimalist editorial **Left-List + Right-Detail split view** (`>= 440px`), displaying the **real active GPT account** (e.g. `dev@example.com · TEAM`), official direct status indicator, model-aware multi-bucket rate-limit bars, **`⚙` model routing & lifecycle sync popover**, **auto-expanding live pulse communication track** (collapsing to a clean 1-line summary on completed sessions), **exact Gemini & GPT models + reasoning effort**, **1-click breakpoint retry on failed/timed-out/quota-exhausted turns with automatic left-conversation continuation**, **floating scroll-reveal quick-jump dots/arrows**, and **clean editorial consensus takeaways (`conclude`)**.
+  - Minimalist editorial **Left-List + Right-Detail split view** (`>= 440px`), displaying the **real active GPT account** (e.g. `dev@example.com · TEAM`), **live running/queued session pill** (`运行 X/Y` / `并发 X/Y · 排队 Q` across open conversations without leaking other conversations' titles/prompts), official direct status indicator, model-aware multi-bucket rate-limit bars, **`⚙` model routing, default & per-account concurrency (`1..6`, default `1`) & lifecycle sync popover**, **auto-expanding live pulse communication track** (plus inline **「立即开始（上限+1）」** and **「仅本次插队」** controls on queued turns), **exact Gemini & GPT models + reasoning effort**, **1-click breakpoint retry on failed/timed-out/quota-exhausted turns with automatic left-conversation continuation**, and **clean editorial consensus takeaways (`conclude`)**.
   - Surface `[模型议会](sidecar://model-council/council_board/)` once on the first GPT interaction in a conversation (default does not pop open Codex Desktop; pass `--open-desktop` only on explicit user request).
 - **Prompt Templates**: [prompt-templates.md](./references/prompt-templates.md)
 - **Visual Asset Generation**: Always use Antigravity's native `image-generator` subagent.
@@ -128,10 +128,12 @@ Set `COUNCIL_PY` to `scripts/council_dispatch.py` inside this skill's directory 
 ```bash
 COUNCIL_PY="$HOME/.gemini/config/plugins/model-council/skills/model-council/scripts/council_dispatch.py"
 
-# 0. Official-direct audit, live account/quota check & model strategy configuration
+# 0. Official-direct audit, live account/quota check & model/concurrency settings
 python3 "$COUNCIL_PY" doctor
 python3 "$COUNCIL_PY" quota
 python3 "$COUNCIL_PY" settings --strategy balanced --secondary-model gpt-6.2-sol
+python3 "$COUNCIL_PY" settings --default-concurrency 1
+python3 "$COUNCIL_PY" settings --account-fp <ACCOUNT_FP> --account-concurrency 2   # 0 restores default
 
 # 1. Round 1 — 立论对撞 (returns session_id <SID> and dispatch_id <DID>)
 cat <<'EOF' | python3 "$COUNCIL_PY" discuss \

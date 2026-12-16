@@ -1,8 +1,8 @@
 {
   "name": "model-council",
   "displayName": "ModelCouncil · 模型议会",
-  "version": "4.6.0",
-  "description": "Antigravity 主模型 (Gemini / Claude) ⇄ OpenAI Codex (GPT-6.3 Astra / Sol / Terra / Luna) 异构双模型议会共创插件：会话级 /model-council 按需开启 + 开启后按复杂度智能分流、双席位对话看板、多档省额度路由、会话归档自动同步、断点续接恢复及右侧一键重试自动唤醒主会话。",
+  "version": "4.7.0",
+  "description": "Antigravity 主模型 (Gemini / Claude) ⇄ OpenAI Codex (GPT-6.3 Astra / Sol / Terra / Luna) 异构双模型议会共创插件：会话级 /model-council 按需开启、分账号并发控制与排队即时启动、双席位对话看板、多档省额度路由、会话归档自动同步、断点续接恢复及右侧一键重试自动唤醒主会话。",
   "author": "NathanielbeeLee",
   "homepage": "https://github.com/NathanielbeeLee/model-council",
   "repository": "https://github.com/NathanielbeeLee/model-council",

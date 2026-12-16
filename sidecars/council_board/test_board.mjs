@@ -2,7 +2,7 @@
  * Automated Node regression tests for ModelCouncil sidecars/council_board (v4.0.0).
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -15,6 +15,7 @@ const {
   buildRetryHandoffMessage,
   cancelVerifiedActiveTurn,
   computeCodexAuthSig,
+  computeConcurrencySnapshot,
   conversationScopeKey,
   createBoardRetryController,
   createLifecycleSyncController,
@@ -22,6 +23,8 @@ const {
   enqueueBoardSettingsUpdate,
   formatDispatchCliPrefix,
   formatFriendlyCliError,
+  getAccountConcurrencyLimit,
+  handleQueuedTurnAction,
   isValidConversationId,
   mergeActiveTurnIntoSessions,
   readActiveTurn,
@@ -2258,6 +2261,247 @@ test('v4.6.0: friendly CLI error formatting, retry metadata, handoff message & b
     assert.equal(stDone.inFlight, false);
     assert.equal(stDone.lastOutcome.ok, true);
     assert.equal(stDone.lastOutcome.notified, true);
+  } finally {
+    rmSync(td, { recursive: true, force: true });
+  }
+});
+
+test('v4.7.0: per-account concurrency snapshot, ETag invalidation, settings overrides & queue-action bump/bypass', async () => {
+  const td = mkdtempSync(join(tmpdir(), 'mc-v47-conc-'));
+  try {
+    const paths = resolveDataPaths(td);
+    mkdirSync(paths.activeDir, { recursive: true });
+    mkdirSync(paths.locksDir, { recursive: true });
+
+    const convA = '11111111-4700-4111-8111-111111111111';
+    const convB = '22222222-4700-4222-8222-222222222222';
+    const convC = '33333333-4700-4333-8333-333333333333';
+
+    // 1) Settings parsing & sanitization for default_account_concurrency & account_concurrency
+    writeFileSync(
+      paths.settingsFile,
+      JSON.stringify({
+        strategy: 'auto',
+        default_account_concurrency: 1,
+        account_concurrency: {
+          fp_acct_b: 3,
+          bad_high: 99,
+          '../bad': 2,
+        },
+      }),
+      'utf-8'
+    );
+    const settings = readSettings(paths);
+    assert.equal(settings.default_account_concurrency, 1);
+    assert.deepEqual(settings.account_concurrency, { fp_acct_b: 3 });
+    assert.equal(getAccountConcurrencyLimit(settings, 'fp_acct_a'), 1);
+    assert.equal(getAccountConcurrencyLimit(settings, 'fp_acct_b'), 3);
+
+    // 2) Live turns across 3 conversations on 2 accounts (Account A: 1 running + 1 queued; Account B: 1 running)
+    const keyA = conversationScopeKey(convA);
+    const keyB = conversationScopeKey(convB);
+    const keyC = conversationScopeKey(convC);
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const writeLive = (key, convId, obj) => {
+      writeFileSync(join(paths.activeDir, `turn-${key}.json`), JSON.stringify({ agy_conversation_id: convId, ...obj }), 'utf-8');
+      writeFileSync(
+        join(paths.locksDir, `dispatch-${key}.lock`),
+        ` pid=${obj.pid} ts=${nowSec} dispatch_id=${obj.dispatch_id} phase=discuss\n`,
+        'utf-8'
+      );
+    };
+
+    writeLive(keyA, convA, {
+      dispatch_id: 'did-run-a',
+      pid: 70001,
+      mode: 'discuss',
+      phase: '立论对撞',
+      state: 'reasoning',
+      activity: 'GPT 正在深度推理…',
+      title: '机密标题 A（不得泄漏到 B）',
+      account_fp: 'fp_acct_a',
+      account_label: 'a@example.com',
+      started_at: nowSec - 10,
+      updated_at: nowSec,
+      prompt: 'secret prompt A',
+      partial_response: '',
+    });
+    writeLive(keyB, convB, {
+      dispatch_id: 'did-queue-b',
+      pid: 70002,
+      mode: 'discuss',
+      phase: '立论对撞',
+      state: 'queued',
+      activity: '账号 a@example.com 并发已满（1/1），排队等待空槽位…',
+      title: '排队中的主题 B',
+      account_fp: 'fp_acct_a',
+      account_label: 'a@example.com',
+      queue_account_fp: 'fp_acct_a',
+      queue_account_label: 'a@example.com',
+      queue_limit: 1,
+      queue_active_count: 1,
+      queued_at: nowSec - 5,
+      started_at: nowSec - 6,
+      updated_at: nowSec,
+      prompt: 'prompt B',
+      partial_response: '',
+    });
+    writeLive(keyC, convC, {
+      dispatch_id: 'did-run-c',
+      pid: 70003,
+      mode: 'run',
+      phase: '编码协同',
+      state: 'editing',
+      activity: 'GPT 正在修改工作区文件…',
+      title: '机密标题 C',
+      account_fp: 'fp_acct_b',
+      account_label: 'b@example.com',
+      started_at: nowSec - 4,
+      updated_at: nowSec,
+      prompt: 'secret prompt C',
+      partial_response: '',
+    });
+
+    const alivePids = new Set([70001, 70002, 70003]);
+    const pidCheck = (p) => alivePids.has(Number(p));
+
+    // Build board state for convB (queued turn) — must see concurrency counts cleanly without leaking convA/convC titles or prompts!
+    const stB1 = buildBoardState('', paths, pidCheck, {
+      conversationId: convB,
+      strictConversationScope: true,
+    });
+    assert.equal(stB1.unchanged, false);
+    assert.equal(stB1.activeTurn.state, 'queued');
+    assert.equal(stB1.activeTurn.queueAccountFp, 'fp_acct_a');
+    assert.equal(stB1.activeTurn.queueLimit, 1);
+    assert.equal(stB1.activeTurn.queueActiveCount, 1);
+    assert.equal(stB1.concurrency.totalRunning, 2);
+    assert.equal(stB1.concurrency.totalQueued, 1);
+    assert.equal(stB1.concurrency.currentAccountFp, 'fp_acct_a');
+    assert.equal(stB1.concurrency.currentAccountRunning, 1);
+    assert.equal(stB1.concurrency.currentAccountQueued, 1);
+    assert.equal(stB1.concurrency.currentAccountLimit, 1);
+    assert.equal(stB1.concurrency.byAccount[0].accountFp, 'fp_acct_a');
+    assert.equal(stB1.concurrency.byAccount[1].accountFp, 'fp_acct_b');
+    assert.equal(stB1.concurrency.byAccount[1].limit, 3);
+    const serializedConc = JSON.stringify(stB1.concurrency);
+    assert.ok(!serializedConc.includes('机密标题'), 'Concurrency snapshot must never leak cross-conversation titles');
+    assert.ok(!serializedConc.includes('secret prompt'), 'Concurrency snapshot must never leak cross-conversation prompts');
+
+    // Merged liveTurn preserves queue metadata for detail card rendering
+    assert.equal(stB1.sessions.length, 1);
+    assert.equal(stB1.sessions[0].turns[0].liveState, 'queued');
+    assert.equal(stB1.sessions[0].turns[0].queueLimit, 1);
+    assert.equal(stB1.sessions[0].turns[0].queueActiveCount, 1);
+
+    // When convC finishes (PID 70003 exits), convB's ETag MUST invalidate because totalRunning drops 2 -> 1!
+    alivePids.delete(70003);
+    const stB2 = buildBoardState(stB1.etag, paths, pidCheck, {
+      conversationId: convB,
+      strictConversationScope: true,
+    });
+    assert.equal(stB2.unchanged, false, 'Cross-conversation running count drop must invalidate ETag');
+    assert.equal(stB2.concurrency.totalRunning, 1);
+    assert.equal(stB2.concurrency.totalQueued, 1);
+
+    // 3) handleQueuedTurnAction guards, bypass_once, bump_and_start, and ceiling fallback
+    assert.equal(
+      (await handleQueuedTurnAction({ action: 'bad', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true }, paths, pidCheck)).ok,
+      false
+    );
+    assert.equal(
+      (await handleQueuedTurnAction({ action: 'bypass_once', dispatchId: 'did-queue-b', conversationId: convA, enforceConversationScope: true }, paths, pidCheck)).ok,
+      false,
+      'Cross-conversation queue action must be rejected'
+    );
+    const alreadyRunning = await handleQueuedTurnAction(
+      { action: 'bump_and_start', dispatchId: 'did-run-a', conversationId: convA, enforceConversationScope: true },
+      paths,
+      pidCheck
+    );
+    assert.equal(alreadyRunning.ok, true);
+    assert.equal(alreadyRunning.alreadyStarted, true);
+
+    // bypass_once writes bypass-<did>.req without touching settings
+    const bypassRes = await handleQueuedTurnAction(
+      { action: 'bypass_once', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true },
+      paths,
+      pidCheck
+    );
+    assert.equal(bypassRes.ok, true);
+    assert.equal(bypassRes.action, 'bypass_once');
+    const bypassMarker = join(paths.activeDir, 'bypass-did-queue-b.req');
+    assert.ok(existsSync(bypassMarker), 'bypass_once must create bypass-<did>.req marker');
+    rmSync(bypassMarker, { force: true });
+
+    // bump_and_start calls updateSettings with bump_account_fp & min_limit = running + 1 (2)
+    const settingsUpdates = [];
+    const bumpRes = await handleQueuedTurnAction(
+      { action: 'bump_and_start', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true },
+      paths,
+      pidCheck,
+      {
+        updateSettings: async (p) => {
+          settingsUpdates.push(p);
+          return {
+            ok: true,
+            bumpedLimit: 2,
+            settings: { ...settings, account_concurrency: { ...settings.account_concurrency, [p.bump_account_fp]: 2 } },
+          };
+        },
+      }
+    );
+    assert.equal(bumpRes.ok, true);
+    assert.equal(bumpRes.action, 'bump_and_start');
+    assert.equal(bumpRes.newLimit, 2);
+    assert.equal(bumpRes.atMaxCeiling, false);
+    assert.deepEqual(settingsUpdates, [{ bump_account_fp: 'fp_acct_a', min_limit: 2 }]);
+    assert.ok(!existsSync(bypassMarker), 'Normal bump below ceiling should NOT need bypass marker');
+
+    // bump_and_start when observed running is already at ceiling (6) MUST ALSO write bypass marker!
+    writeLive(keyB, convB, {
+      dispatch_id: 'did-queue-b',
+      pid: 70002,
+      mode: 'discuss',
+      phase: '立论对撞',
+      state: 'queued',
+      activity: '账号 a@example.com 并发已满（6/6），排队等待空槽位…',
+      title: '排队中的主题 B',
+      account_fp: 'fp_acct_a',
+      account_label: 'a@example.com',
+      queue_account_fp: 'fp_acct_a',
+      queue_account_label: 'a@example.com',
+      queue_limit: 6,
+      queue_active_count: 6,
+      queued_at: nowSec - 5,
+      started_at: nowSec - 6,
+      updated_at: nowSec,
+      prompt: 'prompt B',
+      partial_response: '',
+    });
+    const ceilRes = await handleQueuedTurnAction(
+      { action: 'bump_and_start', dispatchId: 'did-queue-b', conversationId: convB, enforceConversationScope: true },
+      paths,
+      pidCheck,
+      {
+        updateSettings: async (p) => ({
+          ok: true,
+          bumpedLimit: 6,
+          settings: { ...settings, account_concurrency: { ...settings.account_concurrency, [p.bump_account_fp]: 6 } },
+        }),
+      }
+    );
+    assert.equal(ceilRes.ok, true);
+    assert.equal(ceilRes.atMaxCeiling, true);
+    assert.ok(existsSync(bypassMarker), 'bump_and_start at ceiling=6 must also write bypass marker so queued turn starts immediately');
+
+    // Direct unit check on computeConcurrencySnapshot with empty turns
+    const emptySnap = computeConcurrencySnapshot([], settings, { account_fp: 'fp_acct_b', account_label: 'b@example.com' }, null);
+    assert.equal(emptySnap.totalRunning, 0);
+    assert.equal(emptySnap.totalQueued, 0);
+    assert.equal(emptySnap.currentAccountLimit, 3);
+    assert.equal(emptySnap.currentAccountHasOverride, true);
   } finally {
     rmSync(td, { recursive: true, force: true });
   }

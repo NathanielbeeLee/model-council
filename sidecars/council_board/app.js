@@ -17,6 +17,7 @@
     chevDown: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>',
     chevUp: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>',
     retry: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+    play: '<svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>',
   };
 
   function parseSafeHttpUrl(rawTarget) {
@@ -1265,7 +1266,7 @@
       : 'smooth';
   }
 
-  const UI_VERSION = '4.6.0';
+  const UI_VERSION = '4.7.0';
   const apiFetch =
     window.sidecar && typeof window.sidecar.fetch === 'function'
       ? window.sidecar.fetch.bind(window.sidecar)
@@ -1323,10 +1324,14 @@
       secondary_model: '',
       default_effort: '',
       auto_sync_lifecycle: true,
+      default_account_concurrency: 1,
+      account_concurrency: {},
     },
+    concurrency: null,
     activeTurn: null,
     retryStatus: null,
     retrySubmittingDispatchId: '',
+    queueActionSubmittingId: '',
     seenRetryOutcomeId: '',
     searchOpen: false,
     quotaDrawerOpen: false,
@@ -1355,6 +1360,7 @@
     appliedSeq: 0,
     quotaSig: '',
     settingsSig: '',
+    concSig: '',
     activeSig: '',
     listSig: '',
     detailSig: '',
@@ -1364,6 +1370,9 @@
   const els = {
     shell: document.getElementById('shell'),
     statusDot: document.getElementById('status-dot'),
+    concBadge: document.getElementById('conc-badge'),
+    concDot: document.getElementById('conc-dot'),
+    concText: document.getElementById('conc-text'),
     directBadge: document.getElementById('direct-badge'),
     acctToggle: document.getElementById('acct-toggle'),
     acctShort: document.getElementById('acct-short'),
@@ -1381,6 +1390,11 @@
     lblTargetModel: document.getElementById('lbl-target-model'),
     selTargetModel: document.getElementById('sel-target-model'),
     selDefaultEffort: document.getElementById('sel-default-effort'),
+    selDefaultConc: document.getElementById('sel-default-conc'),
+    fieldAcctConc: document.getElementById('field-acct-conc'),
+    lblAcctConc: document.getElementById('lbl-acct-conc'),
+    selAcctConc: document.getElementById('sel-acct-conc'),
+    concSummaryLine: document.getElementById('conc-summary-line'),
     chkAutoSync: document.getElementById('chk-auto-sync'),
     acctFull: document.getElementById('acct-full'),
     resetLabel: document.getElementById('reset-label'),
@@ -1534,11 +1548,117 @@
     }
   }
 
+  function getCurrentAccountContextForSettings() {
+    const c = state.concurrency || null;
+    const q = state.quota || null;
+    const act = state.activeTurn || null;
+    const fp = String(
+      (c && c.currentAccountFp) ||
+        (q && q.account_fp) ||
+        (act && (act.queueAccountFp || act.accountFp)) ||
+        ''
+    ).trim();
+    const label = String(
+      (c && c.currentAccountLabel) ||
+        (q && (q.account_label || q.account_email)) ||
+        (act && (act.queueAccountLabel || act.accountLabel)) ||
+        (fp ? `#${fp}` : '')
+    ).trim();
+    return { fp, label };
+  }
+
+  function renderConcurrency(force = false) {
+    const c = state.concurrency || null;
+    const cfg = state.settings || {};
+    const sig = JSON.stringify([c, cfg.default_account_concurrency, cfg.account_concurrency, state.settingsDrawerOpen]);
+    if (!force && sig === state.concSig) return;
+    state.concSig = sig;
+
+    const totalRunning = c ? Number(c.totalRunning || 0) : 0;
+    const totalQueued = c ? Number(c.totalQueued || 0) : 0;
+    const curFp = c ? String(c.currentAccountFp || '') : '';
+    const curLbl = c ? String(c.currentAccountLabel || '') : '';
+    const curRun = c ? Number(c.currentAccountRunning || 0) : 0;
+    const curQueued = c ? Number(c.currentAccountQueued || 0) : 0;
+    const defLim = Number(cfg.default_account_concurrency || 1) || 1;
+    const curLim = c ? Number(c.currentAccountLimit || defLim) : defLim;
+
+    if (els.concBadge && els.concText && els.concDot) {
+      const showPill = totalRunning > 0 || totalQueued > 0;
+      els.concBadge.classList.toggle('hidden', !showPill);
+      if (showPill) {
+        const isQueued = totalQueued > 0;
+        els.concBadge.classList.toggle('is-queued', isQueued);
+        els.concBadge.classList.toggle('active', state.settingsDrawerOpen);
+        els.concDot.className = isQueued ? 'conc-dot queued' : 'conc-dot';
+        let label = '';
+        if (curFp) {
+          if (curQueued > 0) {
+            label = `并发 ${curRun}/${curLim} · 排队 ${curQueued}`;
+          } else if (totalRunning > curRun) {
+            label = `运行 ${curRun}/${curLim} · 全机 ${totalRunning}`;
+          } else if (totalQueued > 0) {
+            label = `运行 ${totalRunning} · 排队 ${totalQueued}`;
+          } else {
+            label = `运行 ${curRun}/${curLim}`;
+          }
+        } else {
+          label = totalQueued > 0 ? `运行 ${totalRunning} · 排队 ${totalQueued}` : `运行 ${totalRunning}`;
+        }
+        els.concText.textContent = label;
+        const tipLines = [];
+        if (curFp) {
+          tipLines.push(
+            `当前账号 ${curLbl || `#${curFp}`}：运行 ${curRun}/${curLim}${curQueued > 0 ? `，排队 ${curQueued}` : ''}`
+          );
+        }
+        tipLines.push(`全机运行中 GPT 会话：${totalRunning}${totalQueued > 0 ? `（排队 ${totalQueued}）` : ''}`);
+        if (c && Array.isArray(c.byAccount) && c.byAccount.length > 1) {
+          for (const item of c.byAccount) {
+            tipLines.push(
+              `· ${item.accountLabel || `#${item.accountFp || 'unknown'}`}：${item.running}/${item.limit}${item.queued > 0 ? `（排队 ${item.queued}）` : ''}`
+            );
+          }
+        }
+        tipLines.push('点击配置默认及分账号并发上限');
+        els.concBadge.title = tipLines.join('\n');
+      }
+    }
+
+    if (els.concSummaryLine) {
+      if (totalRunning === 0 && totalQueued === 0) {
+        const curNote = curFp ? ` · 当前账号上限 ${curLim}` : ` · 默认上限 ${defLim}`;
+        els.concSummaryLine.textContent = `当前全机运行 0 个 GPT 会话${curNote}（不同账号彼此独立，互不阻塞）`;
+      } else {
+        const parts = [`全机运行 ${totalRunning} 个 GPT 会话`];
+        if (totalQueued > 0) parts.push(`排队 ${totalQueued} 个`);
+        if (c && Array.isArray(c.byAccount) && c.byAccount.length > 0) {
+          const acctBits = c.byAccount.slice(0, 3).map((item) => {
+            const name = String(item.accountLabel || `#${item.accountFp || 'acct'}`);
+            const shortName = name.length > 20 ? `${name.slice(0, 19)}…` : name;
+            return `${shortName} ${item.running}/${item.limit}${item.queued > 0 ? `(+${item.queued}排队)` : ''}`;
+          });
+          parts.push(acctBits.join(' · '));
+        }
+        els.concSummaryLine.textContent = parts.join(' · ');
+      }
+    }
+  }
+
   function renderSettings(force = false) {
     const cfg = state.settings || {};
     const avail = getAvailableModelOptions();
     const extraEfforts = Array.from(getSupportedExtraEfforts());
-    const sig = JSON.stringify([cfg, state.settingsDrawerOpen, state.searchOpen, avail.map((m) => m.id), extraEfforts]);
+    const acctCtx = getCurrentAccountContextForSettings();
+    const sig = JSON.stringify([
+      cfg,
+      state.settingsDrawerOpen,
+      state.searchOpen,
+      avail.map((m) => m.id),
+      extraEfforts,
+      acctCtx.fp,
+      acctCtx.label,
+    ]);
     if (!force && sig === state.settingsSig) return;
     state.settingsSig = sig;
 
@@ -1548,7 +1668,12 @@
     els.btnSearchToggle.setAttribute('aria-expanded', String(showSearch));
 
     const strat = cfg.strategy || 'auto';
-    els.strategyDot.classList.toggle('hidden', strat === 'auto');
+    const defConc = Number(cfg.default_account_concurrency || 1) || 1;
+    const acctOverrides =
+      cfg.account_concurrency && typeof cfg.account_concurrency === 'object' ? cfg.account_concurrency : {};
+    const hasCustomSettings =
+      strat !== 'auto' || defConc !== 1 || Object.keys(acctOverrides).length > 0;
+    els.strategyDot.classList.toggle('hidden', !hasCustomSettings);
     els.btnSettingsToggle.classList.toggle('active', state.settingsDrawerOpen);
     els.btnSettingsToggle.setAttribute('aria-expanded', String(state.settingsDrawerOpen));
     els.settingsDrawer.classList.toggle('hidden', !state.settingsDrawerOpen);
@@ -1566,6 +1691,29 @@
       }
     }
     els.selDefaultEffort.value = cfg.default_effort || 'auto';
+    if (els.selDefaultConc) {
+      els.selDefaultConc.value = String(defConc);
+    }
+    if (els.fieldAcctConc && els.selAcctConc) {
+      if (acctCtx.fp) {
+        els.fieldAcctConc.classList.remove('hidden');
+        if (els.lblAcctConc) {
+          const shortLbl = acctCtx.label.length > 22 ? `${acctCtx.label.slice(0, 21)}…` : acctCtx.label;
+          els.lblAcctConc.textContent = `当前账号并发（${shortLbl}）`;
+          els.lblAcctConc.title = `仅针对 ${acctCtx.label} 单独生效，可覆盖默认并发上限`;
+        }
+        const defOpt = els.selAcctConc.querySelector('option[value="0"]');
+        if (defOpt) {
+          defOpt.textContent = `跟随默认（${defConc} 个）`;
+        }
+        const ovVal = Object.prototype.hasOwnProperty.call(acctOverrides, acctCtx.fp)
+          ? Number(acctOverrides[acctCtx.fp] || 0)
+          : 0;
+        els.selAcctConc.value = String(ovVal >= 1 && ovVal <= 6 ? ovVal : 0);
+      } else {
+        els.fieldAcctConc.classList.add('hidden');
+      }
+    }
     els.chkAutoSync.checked = cfg.auto_sync_lifecycle !== false;
 
     if (strat === 'auto') {
@@ -1597,6 +1745,7 @@
         els.selTargetModel.value = '';
       }
     }
+    renderConcurrency(force);
   }
 
   async function saveUserSettingsPatch(patch) {
@@ -1620,6 +1769,7 @@
       els.settingsSaveStatus.className = 'save-hint saved';
       renderSettings(true);
       renderQuota(true);
+      void pollState(true);
     } catch {
       els.settingsSaveStatus.textContent = '请求异常';
       els.settingsSaveStatus.className = 'save-hint err-text';
@@ -1816,28 +1966,41 @@
         (s) => s.liveDispatchId === act.dispatchId && s.rootSessionId === state.selectedRootId
       );
     const sig = act
-      ? `${act.dispatchId}|${act.state}|${act.activity}|${act.waitingLong}|${viewingLive}|${act.model}`
+      ? `${act.dispatchId}|${act.state}|${act.activity}|${act.waitingLong}|${viewingLive}|${act.model}|${act.queueActiveCount || 0}/${act.queueLimit || 0}|${state.queueActionSubmittingId}`
       : 'idle';
     if (!force && sig === state.activeSig) return;
     state.activeSig = sig;
 
     if (!act) {
       els.activeBanner.classList.add('hidden');
+      els.activeBanner.classList.remove('is-queued');
       els.activeBanner.innerHTML = '';
       return;
     }
 
     const { cleanTitle } = parseCleanTitle(act.title, act.mode);
-    const waitHint = act.waitingLong ? '（等待响应…）' : '';
+    const isQueued = act.state === 'queued';
+    const isSubmitting = Boolean(state.queueActionSubmittingId && state.queueActionSubmittingId === act.dispatchId);
+    const waitHint = !isQueued && act.waitingLong ? '（等待响应…）' : '';
     const jumpHint = viewingLive ? '' : ' · 查看';
+    const timerStart = isQueued ? act.queuedAt || act.startedAt : act.startedAt;
+    const queueBtnsHtml = isQueued
+      ? `
+        <button type="button" class="btn-queue-inline" data-queue-act="bump_and_start" data-dispatch-id="${esc(act.dispatchId)}" title="将该账号并发上限 +1 并立即启动"${isSubmitting ? ' disabled' : ''}>${isSubmitting ? '启动中…' : '立即开始(+1)'}</button>
+        <button type="button" class="btn-queue-inline-ghost" data-queue-act="bypass_once" data-dispatch-id="${esc(act.dispatchId)}" title="不改账号上限，仅本次临时插队启动"${isSubmitting ? ' disabled' : ''}>插队</button>
+      `
+      : '';
+
     els.activeBanner.classList.remove('hidden');
+    els.activeBanner.classList.toggle('is-queued', isQueued);
     els.activeBanner.innerHTML = `
       <div class="active-strip-left">
-        <span class="live-pulse"></span>
-        <span class="active-strip-text"><strong>${esc(act.phase)}</strong> · ${esc(cleanTitle)} — ${esc(act.activity)}${esc(waitHint)}${jumpHint}</span>
+        <span class="live-pulse${isQueued ? ' queued' : ''}"></span>
+        <span class="active-strip-text"><strong>${esc(isQueued ? '排队中' : act.phase)}</strong> · ${esc(cleanTitle)} — ${esc(act.activity)}${esc(waitHint)}${jumpHint}</span>
       </div>
       <div class="active-strip-right">
-        <span class="num" data-live-started="${esc(act.startedAt)}">${esc(fmtElapsed(act.startedAt))}</span>
+        <span class="num" data-live-started="${esc(timerStart)}">${esc(fmtElapsed(timerStart))}</span>
+        ${queueBtnsHtml}
         <button type="button" class="btn-abort" id="btn-cancel-active" data-dispatch-id="${esc(act.dispatchId)}" title="安全中断当前等待并释放调度锁">终止</button>
       </div>
     `;
@@ -1845,6 +2008,9 @@
 
   function describeSessionDotState(s) {
     if (s.isLive) {
+      if (s.liveState === 'queued') {
+        return { cls: 'warn', label: '排队中' };
+      }
       return { cls: 'live', label: '进行中' };
     }
     if (s.activeVerdict === 'pending_user') {
@@ -1920,6 +2086,7 @@
         s.turns.length,
         s.dialogueRounds,
         s.isLive,
+        s.liveState,
         s.liveActivity,
         s.activeVerdict,
         s.lastExecStatus,
@@ -2452,7 +2619,7 @@
           session.archived,
           session.title,
           liveTurn
-            ? `${liveTurn.dispatchId}:${liveTurn.liveState}:${liveTurn.callerModel}:${liveTurn.callerEffort}:${liveTurn.model}:${liveTurn.effort}`
+            ? `${liveTurn.dispatchId}:${liveTurn.liveState}:${liveTurn.queueActiveCount || 0}/${liveTurn.queueLimit || 0}:${liveTurn.callerModel}:${liveTurn.callerEffort}:${liveTurn.model}:${liveTurn.effort}`
             : 'nolive',
           topoExp,
           state.techInfoOpen,
@@ -2462,6 +2629,7 @@
           Boolean(state.retryStatus && state.retryStatus.inFlight),
           (state.retryStatus && state.retryStatus.sourceDispatchId) || '',
           state.retrySubmittingDispatchId,
+          state.queueActionSubmittingId,
         ].join('|')
       : `empty:${state.sessions.length}:${state.modeFilter}:${state.searchQuery}`;
 
@@ -2613,12 +2781,46 @@
           </div>`;
 
         if (t.isLive) {
+          const isQueued = t.liveState === 'queued';
           const partialHtml = t.partialResponse ? renderMarkdown(t.partialResponse) : '';
+          const liveStart = isQueued ? t.queuedAt || t.startedAt : t.startedAt;
+          const livePrefix = isQueued ? '已排队 ' : '已运行 ';
+          const isSubmittingQueue = Boolean(
+            state.queueActionSubmittingId && state.queueActionSubmittingId === t.dispatchId
+          );
+          const maxLim = (state.concurrency && state.concurrency.maxLimit) || 6;
+          const atCeiling = Boolean(t.queueLimit && t.queueLimit >= maxLim);
+          const startBtnText = isSubmittingQueue
+            ? '正在启动…'
+            : atCeiling
+              ? `立即开始（已达上限 ${maxLim}，插队）`
+              : '立即开始（上限+1）';
+          const liveBodyHtml = isQueued
+            ? `
+                <div class="queue-box">
+                  <div class="queue-box-head">
+                    <span class="live-pulse queued"></span>
+                    <span class="queue-box-title" data-live-activity>${esc(t.liveActivity || '当前账号并发已满，排队等待空槽位…')}</span>
+                  </div>
+                  <p class="queue-box-sub">前一会话结束后会自动开始；也可以直接调高该账号并发上限，或仅让本轮临时插队。</p>
+                  <div class="queue-box-actions">
+                    <button type="button" class="btn-queue-start" data-queue-act="bump_and_start" data-dispatch-id="${esc(t.dispatchId)}" title="持久化调高该账号并发上限并立即启动本轮"${isSubmittingQueue ? ' disabled' : ''}>${ICONS.play}<span>${esc(startBtnText)}</span></button>
+                    <button type="button" class="btn-queue-bypass" data-queue-act="bypass_once" data-dispatch-id="${esc(t.dispatchId)}" title="保持该账号保存的并发上限不变，仅本轮临时插队运行"${isSubmittingQueue ? ' disabled' : ''}>仅本次插队</button>
+                  </div>
+                </div>
+              `
+            : `
+                <div class="msg-body" data-live-partial data-sig="${esc(t.partialSig || (t.partialResponse || '').length)}">${partialHtml}</div>
+                <p class="muted" style="margin:7px 0 0;display:flex;align-items:center;gap:7px;font-size:12px">
+                  <span class="live-pulse"></span>
+                  <span data-live-activity>${esc(t.liveActivity || 'GPT 正在处理任务…')}</span>
+                </p>
+              `;
           return `
             <article class="round-section" id="${anchorId}" data-nav-anchor="${anchorId}">
               <div class="round-divider">
                 ${roundLabelHtml}
-                <span class="num" data-live-started="${esc(t.startedAt)}">已运行 ${esc(fmtElapsed(t.startedAt))}</span>
+                <span class="num" data-live-started="${esc(liveStart)}" data-live-label="${esc(livePrefix)}">${esc(livePrefix)}${esc(fmtElapsed(liveStart))}</span>
               </div>
 
               <div class="speaker-turn caller" data-speaker-role="caller" data-speaker-name="${esc(callerName)}" data-speaker-short="主模型" data-speaker-mono="${esc(callerMono)}">
@@ -2633,11 +2835,7 @@
                 <div class="speaker-line">
                   ${speakerMeta('gpt', gptMono, gptName, gptEffort)}
                 </div>
-                <div class="msg-body" data-live-partial data-sig="${esc(t.partialSig || (t.partialResponse || '').length)}">${partialHtml}</div>
-                <p class="muted" style="margin:7px 0 0;display:flex;align-items:center;gap:7px;font-size:12px">
-                  <span class="live-pulse"></span>
-                  <span data-live-activity>${esc(t.liveActivity || 'GPT 正在处理任务…')}</span>
-                </p>
+                ${liveBodyHtml}
               </div>
             </article>
           `;
@@ -2787,7 +2985,8 @@
     for (const el of document.querySelectorAll('[data-live-started]')) {
       const st = Number(el.getAttribute('data-live-started') || 0);
       if (st > 0) {
-        const prefix = el.closest('.round-section') ? '已运行 ' : '';
+        const customPrefix = el.getAttribute('data-live-label');
+        const prefix = customPrefix !== null ? customPrefix : el.closest('.round-section') ? '已运行 ' : '';
         el.textContent = `${prefix}${fmtElapsed(st)}`;
       }
     }
@@ -2810,6 +3009,7 @@
     state.activeTurn = null;
     state.retryStatus = null;
     state.retrySubmittingDispatchId = '';
+    state.queueActionSubmittingId = '';
     state.seenRetryOutcomeId = '';
     state.selectedRootId = null;
     state.userReadingHistory = false;
@@ -2942,8 +3142,18 @@
         state.settings = data.settings;
       }
       state.activeTurn = data.activeTurn || null;
+      state.concurrency = data.concurrency || null;
       state.retryStatus = data.retryStatus || null;
       state.sessions = Array.isArray(data.sessions) ? data.sessions : [];
+
+      if (
+        state.queueActionSubmittingId &&
+        (!state.activeTurn ||
+          state.activeTurn.dispatchId !== state.queueActionSubmittingId ||
+          state.activeTurn.state !== 'queued')
+      ) {
+        state.queueActionSubmittingId = '';
+      }
 
       if (state.activeTurn || !(state.retryStatus && state.retryStatus.inFlight)) {
         if (state.retrySubmittingDispatchId) {
@@ -2999,6 +3209,7 @@
       }
 
       renderSettings(force);
+      renderConcurrency(force);
       renderList(force);
       renderActiveState(force);
       renderQuota(force);
@@ -3049,6 +3260,15 @@
     renderSettings(true);
   });
 
+  if (els.concBadge) {
+    els.concBadge.addEventListener('click', () => {
+      state.settingsDrawerOpen = !state.settingsDrawerOpen;
+      if (state.settingsDrawerOpen) state.quotaDrawerOpen = false;
+      renderQuota(true);
+      renderSettings(true);
+    });
+  }
+
   els.selStrategy.addEventListener('change', () => {
     const strat = els.selStrategy.value;
     const avail = getAvailableModelOptions();
@@ -3073,6 +3293,28 @@
   els.selDefaultEffort.addEventListener('change', () => {
     saveUserSettingsPatch({ default_effort: els.selDefaultEffort.value || 'auto' });
   });
+
+  if (els.selDefaultConc) {
+    els.selDefaultConc.addEventListener('change', () => {
+      const val = Number(els.selDefaultConc.value || 1);
+      if (Number.isInteger(val) && val >= 1 && val <= 6) {
+        saveUserSettingsPatch({ default_account_concurrency: val });
+      }
+    });
+  }
+
+  if (els.selAcctConc) {
+    els.selAcctConc.addEventListener('change', () => {
+      const acctCtx = getCurrentAccountContextForSettings();
+      const val = Number(els.selAcctConc.value);
+      if (acctCtx.fp && Number.isInteger(val) && val >= 0 && val <= 6) {
+        saveUserSettingsPatch({
+          account_concurrency_fp: acctCtx.fp,
+          account_concurrency_limit: val,
+        });
+      }
+    });
+  }
 
   els.chkAutoSync.addEventListener('change', () => {
     saveUserSettingsPatch({ auto_sync_lifecycle: Boolean(els.chkAutoSync.checked) });
@@ -3101,6 +3343,18 @@
   }
 
   els.activeBanner.addEventListener('click', async (e) => {
+    const queueBtn = e.target.closest('[data-queue-act]');
+    if (queueBtn) {
+      e.stopPropagation();
+      if (queueBtn.disabled) return;
+      const did = queueBtn.getAttribute('data-dispatch-id') || '';
+      const qAct = queueBtn.getAttribute('data-queue-act') || '';
+      if (did && qAct) {
+        void triggerQueuedTurnAction(did, qAct);
+      }
+      return;
+    }
+
     const cancelBtn = e.target.closest('#btn-cancel-active');
     if (cancelBtn) {
       e.stopPropagation();
@@ -3279,6 +3533,57 @@
     }
   }
 
+  async function triggerQueuedTurnAction(dispatchId, action) {
+    const did = String(dispatchId || '').trim();
+    const act = String(action || '').trim();
+    if (!did || (act !== 'bump_and_start' && act !== 'bypass_once') || state.queueActionSubmittingId) {
+      return;
+    }
+    const reqConv = currentConversationId();
+    const reqEpoch = state.convEpoch;
+    state.queueActionSubmittingId = did;
+    renderActiveState(true);
+    renderDetail(true);
+    try {
+      const res = await apiFetch('/api/queue-action', {
+        method: 'POST',
+        body: JSON.stringify({
+          dispatchId: did,
+          action: act,
+          conversationId: reqConv,
+        }),
+      });
+      const data = res.ok ? await res.json() : { ok: false, error: `HTTP ${res.status}` };
+      if (state.convEpoch !== reqEpoch || currentConversationId() !== reqConv) return;
+      if (!data.ok) {
+        state.queueActionSubmittingId = '';
+        renderActiveState(true);
+        renderDetail(true);
+        showOpToast(data.error || '启动排队任务失败', 'error', 5000);
+        return;
+      }
+      if (data.settings && typeof data.settings === 'object') {
+        state.settings = data.settings;
+        renderSettings(true);
+      }
+      showOpToast(data.message || '已触发立即启动，正在连接 Codex…', 'ok', 4000);
+      if (data.alreadyStarted) {
+        state.queueActionSubmittingId = '';
+      }
+      void pollState(true);
+      pollScheduler.scheduleTransient('queue-act-kick', () => void pollState(true), 420, {
+        forcePollOnHide: true,
+      });
+    } catch {
+      if (state.convEpoch === reqEpoch && currentConversationId() === reqConv) {
+        state.queueActionSubmittingId = '';
+        renderActiveState(true);
+        renderDetail(true);
+        showOpToast('排队启动请求异常', 'error', 5000);
+      }
+    }
+  }
+
   async function triggerTurnRetry(dispatchId, allowWriteRetry = false) {
     const did = String(dispatchId || '').trim();
     if (!did || state.retrySubmittingDispatchId) return;
@@ -3381,7 +3686,8 @@
     if (
       state.settingsDrawerOpen &&
       !e.target.closest('#settings-drawer') &&
-      !e.target.closest('#btn-settings-toggle')
+      !e.target.closest('#btn-settings-toggle') &&
+      !e.target.closest('#conc-badge')
     ) {
       state.settingsDrawerOpen = false;
       renderSettings(true);
@@ -3488,6 +3794,17 @@
       const rc = state.pendingRetryConfirm;
       if (rc && rc.dispatchId) {
         void triggerTurnRetry(rc.dispatchId, true);
+      }
+      return;
+    }
+
+    const queueBtn = e.target.closest('[data-queue-act]');
+    if (queueBtn) {
+      if (queueBtn.disabled) return;
+      const did = queueBtn.getAttribute('data-dispatch-id') || '';
+      const qAct = queueBtn.getAttribute('data-queue-act') || '';
+      if (did && qAct) {
+        void triggerQueuedTurnAction(did, qAct);
       }
       return;
     }

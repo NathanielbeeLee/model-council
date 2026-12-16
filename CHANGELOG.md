@@ -2,6 +2,15 @@
 
 All notable changes to **ModelCouncil · 模型议会** are documented in this file.
 
+## [4.7.0] - 2026-12-16
+
+### Added
+- **Crash-safe per-account concurrency slot pool & automatic queueing (`council_dispatch.py`)**: introduced per-account OS slot locks (`.data/locks/acct-<fp>-gate.lock` + `acct-<fp>-slot-0..5.lock`, defaulting to **`1`** concurrent GPT session per account, configurable globally via `--default-concurrency 1..6` and independently per account via `--account-fp <fp> --account-concurrency 0..6` or atomic `--bump-account-concurrency <fp>`). Different Codex accounts never block each other; when an account's slots are full, new turns close the idle `codex app-server`, enter `state=queued` with live queue telemetry, auto-start as soon as a slot frees (or on Codex account switch via `auth.json` detection), and support instant wakeup via saved limit bump or one-time `.data/active/bypass-<dispatch_id>.req` override (bypassed turns still occupy an OS slot so subsequent turns respect concurrency limits).
+- **Live running session counter & queued instant-start controls in `模型议会` (`council_board/main.mjs`, `index.html`, `app.js`, `styles.css`)**:
+  - Topbar displays a live running/queued pill (`运行 X/Y`, `并发 X/Y · 排队 Q`, or `运行 X/Y · 全机 Z`) across all open Antigravity conversations on this machine without leaking any titles, prompts, or conversation IDs across conversations.
+  - Queued turns show an inline warm-amber queue card (and top-strip controls) with **「立即开始（上限+1）」** (atomically raises that account's persisted concurrency limit via `POST /api/queue-action` and starts immediately, with automatic bypass fallback at the max ceiling of `6`) and **「仅本次插队」** (starts this turn immediately via a one-time bypass marker without changing the saved account limit).
+  - Settings drawer (`⚙`) adds **默认账号并发上限** (`1..6`) and **当前账号并发上限** (`跟随默认 / 1..6`) selectors plus a live per-account concurrency summary line.
+
 ## [4.6.0] - 2026-12-16
 
 ### Added
